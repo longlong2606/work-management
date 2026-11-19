@@ -2594,6 +2594,14 @@ export function SchedulePage() {
               const dayHasAbsence = filterUserId === "all" ? (absentInShift.length >= (totalMembers || 21)) : Boolean(isDayTargetAbsent);
               const dayHasPending = filterUserId === "all" ? (pendingInShift.length > 0) : Boolean(isDayTargetPending);
 
+              const myDayReg = user?.id
+                ? schedule.find(
+                    (s) => s.shift_id === shift.id && s.work_date === currentDate && s.user_id === user.id
+                  )
+                : null;
+              const isMyAbsentInDay = Boolean(targetDayReg ? isDayTargetAbsent : myDayReg?.attendance_status === "absent");
+              const isMyPendingInDay = Boolean(targetDayReg ? isDayTargetPending : myDayReg?.attendance_status === "pending_absence");
+
               return (
                 <div
                   key={shift.id}

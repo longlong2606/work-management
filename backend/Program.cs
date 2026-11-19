@@ -1286,10 +1286,13 @@ app.MapGet("/api/subtasks/{subtaskId:long}/comments", (long subtaskId, HttpConte
     bool isAssignee = conn.ExecuteScalar<int>(
         "SELECT COUNT(1) FROM subtask_assignees WHERE subtask_id = @subtaskId AND user_id = @userId",
         new { subtaskId, userId = currentUser.id }) > 0;
+    bool isTaskLeader = leaderId.HasValue && leaderId.Value == currentUser.id;
+    bool isTaskCreator = createdBy.HasValue && createdBy.Value == currentUser.id;
+    bool isAdminOrManager = currentUser.role == "admin" || currentUser.role == "manager";
 
-    if (!isAssignee)
+    if (!isAssignee && !isTaskLeader && !isTaskCreator && !isAdminOrManager)
     {
-        return Results.Json(new { detail = "Bạn không được giao mục việc này nên không có quyền xem trao đổi!" }, statusCode: 403);
+        return Results.Json(new { detail = "Bạn không có quyền xem trao đổi của mục việc này!" }, statusCode: 403);
     }
 
     var comments = conn.Query<dynamic>(@"
@@ -1331,10 +1334,13 @@ app.MapPost("/api/subtasks/{subtaskId:long}/comments", (long subtaskId, AddSubta
     var assignees = conn.Query<long>(
         "SELECT user_id FROM subtask_assignees WHERE subtask_id = @subtaskId", new { subtaskId }).ToList();
     bool isAssignee = assignees.Contains(currentUser.id);
+    bool isTaskLeader = leaderId.HasValue && leaderId.Value == currentUser.id;
+    bool isTaskCreator = createdBy.HasValue && createdBy.Value == currentUser.id;
+    bool isAdminOrManager = currentUser.role == "admin" || currentUser.role == "manager";
 
-    if (!isAssignee)
+    if (!isAssignee && !isTaskLeader && !isTaskCreator && !isAdminOrManager)
     {
-        return Results.Json(new { detail = "Bạn không được giao mục việc này nên không có quyền gửi trao đổi!" }, statusCode: 403);
+        return Results.Json(new { detail = "Bạn không có quyền gửi trao đổi trong mục việc này!" }, statusCode: 403);
     }
 
     long newId;
@@ -1355,17 +1361,7 @@ app.MapPost("/api/subtasks/{subtaskId:long}/comments", (long subtaskId, AddSubta
         newId = conn.ExecuteScalar<long>("SELECT last_insert_rowid()");
     }
 
-    // Trigger email notification
-    EmailService.SendSubtaskCommentNotification(
-        taskId,
-        subtaskId,
-        subtaskTitle,
-        taskTitle,
-        currentUser.id,
-        currentUser.full_name ?? currentUser.username,
-        req.content.Trim(),
-        leaderId,
-        assignees);
+    // Không gửi email khi trao đổi trong mục việc để tránh làm phiền / spam hộp thư người dùng
 
     var createdComment = conn.QueryFirstOrDefault<dynamic>(@"
         SELECT c.id, c.subtask_id, c.task_id, c.user_id, c.content, c.created_at,
@@ -4915,14 +4911,14 @@ app.MapGet("/api/system/network-info", () =>
     }
 
     using var conn = Database.GetConnection();
-    var publicUrl = conn.QueryFirstOrDefault<string>("SELECT value FROM system_settings WHERE key = 'app_url'") ?? "https://dev-wms.codeforfun.id.vn";
+    var publicUrl = conn.QueryFirstOrDefault<string>("SELECT value FROM system_settings WHERE key = 'app_url'") ?? "https://calendar.aihoc.ai.vn";
 
     return Results.Ok(new
     {
         local_ip = localIp,
         backend_port = 8000,
         frontend_port = 5173,
-        public_url = !string.IsNullOrWhiteSpace(publicUrl) ? publicUrl.TrimEnd('/') : "https://dev-wms.codeforfun.id.vn",
+        public_url = !string.IsNullOrWhiteSpace(publicUrl) ? publicUrl.TrimEnd('/') : "https://calendar.aihoc.ai.vn",
         lan_url_dev = $"http://{localIp}:5173",
         lan_url_prod = $"http://{localIp}:8000"
     });

@@ -19,7 +19,7 @@ export function MobileConnectModal({ isOpen, onClose }) {
   const [connectMode, setConnectMode] = useState("lan");
   
   // Public Tunnel URL & LAN IP chuẩn
-  const DEFAULT_TUNNEL_URL = "https://dev-wms.codeforfun.id.vn";
+  const DEFAULT_TUNNEL_URL = "https://calendar.aihoc.ai.vn";
   const DEFAULT_LAN_IP = "192.168.1.161";
   
   const [tunnelUrl, setTunnelUrl] = useState(DEFAULT_TUNNEL_URL);

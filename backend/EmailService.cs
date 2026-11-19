@@ -53,7 +53,7 @@ public static class EmailService
         catch { }
 
         // Default production domain
-        return "https://dev-wms.codeforfun.id.vn";
+        return "https://calendar.aihoc.ai.vn";
     }
 
     public static string GenerateScheduleEmailHtml(string recipientName, string weekStart, IEnumerable<dynamic> shiftsSummary, string announcement, string? appUrl = null)

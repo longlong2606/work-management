@@ -1,8 +1,10 @@
 import React from "react";
 import { X, Users, Clock, AlertTriangle, CheckCircle2, Phone, Mail } from "lucide-react";
 
-export function RosterDetailModal({ shift, dateStr, members, events, onClose }) {
+export function RosterDetailModal({ shift, dateStr, members = [], events = [], onClose }) {
   if (!shift) return null;
+  const safeMembers = Array.isArray(members) ? members : [];
+  const safeEvents = Array.isArray(events) ? events : [];
 
   return (
     <div
@@ -103,13 +105,13 @@ export function RosterDetailModal({ shift, dateStr, members, events, onClose }) 
             >
               <Users size={18} color="#2563eb" />
               {(() => {
-                const absent = members.filter(m => m.attendance_status === 'absent').length;
-                const present = Math.max(0, members.length - absent);
-                return `DANH SÁCH THÀNH VIÊN TRỰC (${present}/${members.length} NGƯỜI CÓ MẶT${absent > 0 ? ` • ${absent} VẮNG` : ""})`;
+                const absent = safeMembers.filter(m => m.attendance_status === 'absent').length;
+                const present = Math.max(0, safeMembers.length - absent);
+                return `DANH SÁCH THÀNH VIÊN TRỰC (${present}/${safeMembers.length} NGƯỜI CÓ MẶT${absent > 0 ? ` • ${absent} VẮNG` : ""})`;
               })()}
             </h4>
 
-            {members.length === 0 ? (
+            {safeMembers.length === 0 ? (
               <div
                 style={{
                   padding: 20,
@@ -124,7 +126,7 @@ export function RosterDetailModal({ shift, dateStr, members, events, onClose }) 
               </div>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                {members.map((m, idx) => {
+                {safeMembers.map((m, idx) => {
                   const isAbsent = m.attendance_status === "absent";
                   return (
                     <div
@@ -210,7 +212,7 @@ export function RosterDetailModal({ shift, dateStr, members, events, onClose }) 
           </div>
 
           {/* Sự kiện của ca */}
-          {events && events.length > 0 && (
+          {safeEvents && safeEvents.length > 0 && (
             <div>
               <h4
                 style={{
@@ -224,10 +226,10 @@ export function RosterDetailModal({ shift, dateStr, members, events, onClose }) 
                 }}
               >
                 <Clock size={18} color="#d97706" />
-                SỰ KIỆN TRONG CA ({events.length})
+                SỰ KIỆN TRONG CA ({safeEvents.length})
               </h4>
               <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                {events.map((ev, i) => (
+                {safeEvents.map((ev, i) => (
                   <div
                     key={ev.id || i}
                     style={{
