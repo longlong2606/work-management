@@ -624,9 +624,6 @@ app.MapPost("/api/tasks/{taskId:long}/subtasks", (long taskId, CreateSubtaskRequ
     if (!DateTime.TryParse(req.due_at, out var parsedDueAt))
         return Results.BadRequest(new { detail = "Định dạng hạn chót mục việc không hợp lệ!" });
 
-    if (parsedDueAt < DateTime.Today)
-        return Results.BadRequest(new { detail = "Hạn chót mục việc không thể đặt trong quá khứ!" });
-
     if (!string.IsNullOrWhiteSpace((string?)task.planned_date) && DateTime.TryParse((string?)task.planned_date, out var taskPlannedDate))
     {
         if (parsedDueAt < taskPlannedDate.Date)
@@ -761,10 +758,6 @@ app.MapPut("/api/subtasks/{id:long}", (long id, UpdateSubtaskRequest req, HttpCo
 
     if (!DateTime.TryParse(req.due_at, out var parsedDueAt))
         return Results.BadRequest(new { detail = "Định dạng hạn chót mục việc không hợp lệ!" });
-
-    string? subtaskStatus = (string?)subtask.subtask_status;
-    if (subtaskStatus != "FINISHED" && parsedDueAt < DateTime.Today)
-        return Results.BadRequest(new { detail = "Hạn chót mục việc không thể đặt trong quá khứ!" });
 
     if (!string.IsNullOrWhiteSpace((string?)subtask.planned_date) && DateTime.TryParse((string?)subtask.planned_date, out var taskPlannedDate))
     {

@@ -3036,18 +3036,11 @@ function AddSubtaskModal({ isOpen, onClose, taskId, taskPlannedDate, taskDeadlin
   const remainingCp = Math.max(0, totalCp - currentAllocatedCp);
   const [cpPoints, setCpPoints] = useState(() => (totalCp > 0 && remainingCp > 0 ? Math.min(1, remainingCp) : 1));
 
-  // Tính toán mốc min (không được trước ngày bắt đầu nhiệm vụ và không được ở quá khứ)
+  // Tính toán mốc min (không được trước ngày bắt đầu nhiệm vụ cha)
   const minDueAt = useMemo(() => {
-    const now = new Date();
-    const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-    let minDateStr = todayStr;
-    if (taskPlannedDate) {
-      const plannedOnly = taskPlannedDate.substring(0, 10);
-      if (plannedOnly > minDateStr) {
-        minDateStr = plannedOnly;
-      }
-    }
-    return `${minDateStr}T00:00`;
+    if (!taskPlannedDate) return undefined;
+    const plannedOnly = taskPlannedDate.substring(0, 10);
+    return `${plannedOnly}T00:00`;
   }, [taskPlannedDate]);
 
   // Tính toán mốc max (không được vượt quá hạn chót nhiệm vụ cha nếu có)
@@ -3056,6 +3049,12 @@ function AddSubtaskModal({ isOpen, onClose, taskId, taskPlannedDate, taskDeadlin
     const s = taskDeadline.replace(" ", "T");
     return s.length >= 16 ? s.substring(0, 16) : s;
   }, [taskDeadline]);
+
+  // Đảm bảo không bao giờ để min > max làm vô hiệu hóa bộ chọn ngày của trình duyệt
+  const safeMinDueAt = useMemo(() => {
+    if (minDueAt && maxDueAt && minDueAt > maxDueAt) return undefined;
+    return minDueAt;
+  }, [minDueAt, maxDueAt]);
 
   // Cho phép giao mục việc cho cả thành viên và Leader (chỉ loại trừ Admin)
   const assignableMembers = useMemo(() => {
@@ -3106,9 +3105,9 @@ function AddSubtaskModal({ isOpen, onClose, taskId, taskPlannedDate, taskDeadlin
       setError("Vui lòng chọn Hạn chót (ngày và giờ) cho mục việc!");
       return;
     }
-    if (minDueAt && dueAt < minDueAt) {
-      const minDisplay = taskPlannedDate ? taskPlannedDate.substring(0, 10) : "hôm nay";
-      setError(`Hạn chót mục việc không thể đặt trong quá khứ hoặc trước ngày bắt đầu nhiệm vụ (${minDisplay})!`);
+    if (safeMinDueAt && dueAt < safeMinDueAt) {
+      const minDisplay = taskPlannedDate ? taskPlannedDate.substring(0, 10) : "";
+      setError(`Hạn chót mục việc không thể đặt trước ngày bắt đầu nhiệm vụ (${minDisplay})!`);
       return;
     }
     if (maxDueAt && dueAt > maxDueAt) {
@@ -3487,7 +3486,7 @@ function AddSubtaskModal({ isOpen, onClose, taskId, taskPlannedDate, taskDeadlin
               <input
                 type="datetime-local"
                 required
-                min={minDueAt}
+                min={safeMinDueAt}
                 max={maxDueAt}
                 value={dueAt}
                 onChange={(e) => setDueAt(e.target.value)}
@@ -3502,7 +3501,7 @@ function AddSubtaskModal({ isOpen, onClose, taskId, taskPlannedDate, taskDeadlin
                 }}
               />
               <small style={{ fontSize: 11, color: "#64748b", marginTop: 4, display: "block" }}>
-                📅 Hạn chót từ <strong>{taskPlannedDate ? taskPlannedDate.substring(0, 10) : "hôm nay"}</strong>
+                📅 Khung hạn chót: <strong>{taskPlannedDate ? `từ ${taskPlannedDate.substring(0, 10)}` : "tùy chọn"}</strong>
                 {taskDeadline ? ` đến ${taskDeadline}` : ""}.
               </small>
             </div>
@@ -3699,19 +3698,12 @@ function EditSubtaskModal({ isOpen, onClose, subtask, taskPlannedDate, taskDeadl
   const [dueAt, setDueAt] = useState(subtask?.due_at ? subtask.due_at.replace(" ", "T").slice(0, 16) : "");
   const [cpPoints, setCpPoints] = useState(subtask?.cp_points ?? 1);
 
-  // Tính toán mốc min (không được trước ngày bắt đầu nhiệm vụ và không được ở quá khứ)
+  // Tính toán mốc min (không được trước ngày bắt đầu nhiệm vụ cha)
   const minDueAt = useMemo(() => {
     if (subtask?.status === "FINISHED") return undefined;
-    const now = new Date();
-    const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-    let minDateStr = todayStr;
-    if (taskPlannedDate) {
-      const plannedOnly = taskPlannedDate.substring(0, 10);
-      if (plannedOnly > minDateStr) {
-        minDateStr = plannedOnly;
-      }
-    }
-    return `${minDateStr}T00:00`;
+    if (!taskPlannedDate) return undefined;
+    const plannedOnly = taskPlannedDate.substring(0, 10);
+    return `${plannedOnly}T00:00`;
   }, [taskPlannedDate, subtask?.status]);
 
   // Tính toán mốc max (không được vượt quá hạn chót nhiệm vụ cha nếu có)
@@ -3720,6 +3712,12 @@ function EditSubtaskModal({ isOpen, onClose, subtask, taskPlannedDate, taskDeadl
     const s = taskDeadline.replace(" ", "T");
     return s.length >= 16 ? s.substring(0, 16) : s;
   }, [taskDeadline]);
+
+  // Đảm bảo không bao giờ để min > max làm vô hiệu hóa bộ chọn ngày của trình duyệt
+  const safeMinDueAt = useMemo(() => {
+    if (minDueAt && maxDueAt && minDueAt > maxDueAt) return undefined;
+    return minDueAt;
+  }, [minDueAt, maxDueAt]);
 
   // Cho phép giao mục việc cho cả thành viên và Leader (chỉ loại trừ Admin)
   const assignableMembers = useMemo(() => {
@@ -3788,9 +3786,9 @@ function EditSubtaskModal({ isOpen, onClose, subtask, taskPlannedDate, taskDeadl
       setError("Vui lòng chọn Hạn chót (ngày và giờ) cho mục việc!");
       return;
     }
-    if (minDueAt && dueAt < minDueAt) {
-      const minDisplay = taskPlannedDate ? taskPlannedDate.substring(0, 10) : "hôm nay";
-      setError(`Hạn chót mục việc không thể đặt trong quá khứ hoặc trước ngày bắt đầu nhiệm vụ (${minDisplay})!`);
+    if (safeMinDueAt && dueAt < safeMinDueAt) {
+      const minDisplay = taskPlannedDate ? taskPlannedDate.substring(0, 10) : "";
+      setError(`Hạn chót mục việc không thể đặt trước ngày bắt đầu nhiệm vụ (${minDisplay})!`);
       return;
     }
     if (maxDueAt && dueAt > maxDueAt) {
@@ -4186,7 +4184,7 @@ function EditSubtaskModal({ isOpen, onClose, subtask, taskPlannedDate, taskDeadl
               <input
                 type="datetime-local"
                 required
-                min={minDueAt}
+                min={safeMinDueAt}
                 max={maxDueAt}
                 value={dueAt}
                 onChange={(e) => setDueAt(e.target.value)}
@@ -4201,7 +4199,7 @@ function EditSubtaskModal({ isOpen, onClose, subtask, taskPlannedDate, taskDeadl
                 }}
               />
               <small style={{ fontSize: 11, color: "#64748b", marginTop: 4, display: "block" }}>
-                📅 Hạn chót từ <strong>{taskPlannedDate ? taskPlannedDate.substring(0, 10) : "hôm nay"}</strong>
+                📅 Khung hạn chót: <strong>{taskPlannedDate ? `từ ${taskPlannedDate.substring(0, 10)}` : "tùy chọn"}</strong>
                 {taskDeadline ? ` đến ${taskDeadline}` : ""}.
               </small>
             </div>
