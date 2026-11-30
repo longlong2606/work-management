@@ -275,6 +275,15 @@ app.MapPost("/api/tasks", (CreateTaskRequest req, HttpContext ctx) =>
 
     if (string.IsNullOrWhiteSpace(req.title))
         return Results.BadRequest(new { detail = "Tiêu đề nhiệm vụ không được để trống!" });
+
+    if (!string.IsNullOrWhiteSpace(req.planned_date) && !string.IsNullOrWhiteSpace(req.deadline))
+    {
+        if (DateTime.TryParse(req.planned_date, out var pd) && DateTime.TryParse(req.deadline, out var dl))
+        {
+            if (dl < pd.Date)
+                return Results.BadRequest(new { detail = $"Hạn chót nhiệm vụ ({dl:dd/MM/yyyy HH:mm}) không thể đặt trước ngày dự kiến bắt đầu ({pd:dd/MM/yyyy})!" });
+        }
+    }
     if (string.IsNullOrWhiteSpace(req.deadline))
         return Results.BadRequest(new { detail = "Hạn chót (Deadline) không được để trống!" });
     if (req.leader_id <= 0)
@@ -353,6 +362,15 @@ app.MapPut("/api/tasks/{id:long}", (long id, UpdateTaskRequest req, HttpContext 
 
     if (string.IsNullOrWhiteSpace(req.title))
         return Results.BadRequest(new { detail = "Tiêu đề nhiệm vụ không được để trống!" });
+
+    if (!string.IsNullOrWhiteSpace(req.planned_date) && !string.IsNullOrWhiteSpace(req.deadline))
+    {
+        if (DateTime.TryParse(req.planned_date, out var pd) && DateTime.TryParse(req.deadline, out var dl))
+        {
+            if (dl < pd.Date)
+                return Results.BadRequest(new { detail = $"Hạn chót nhiệm vụ ({dl:dd/MM/yyyy HH:mm}) không thể đặt trước ngày dự kiến bắt đầu ({pd:dd/MM/yyyy})!" });
+        }
+    }
 
     long targetLeaderId = req.leader_id > 0 ? req.leader_id : (existingLeaderId ?? currentUser.id);
     int totalCp = Math.Max(0, req.total_cp);
@@ -582,7 +600,7 @@ app.MapPost("/api/tasks/{taskId:long}/subtasks", (long taskId, CreateSubtaskRequ
     if (currentUser == null) return Results.Unauthorized();
 
     using var conn = Database.GetConnection();
-    var task = conn.QueryFirstOrDefault<dynamic>("SELECT id, title, leader_id, status FROM tasks WHERE id = @taskId", new { taskId });
+    var task = conn.QueryFirstOrDefault<dynamic>("SELECT id, title, planned_date, deadline, leader_id, status FROM tasks WHERE id = @taskId", new { taskId });
     if (task == null) return Results.NotFound(new { detail = "Nhiệm vụ cha không tồn tại!" });
 
     if ((string)task.status == "FINISHED")
@@ -602,6 +620,24 @@ app.MapPost("/api/tasks/{taskId:long}/subtasks", (long taskId, CreateSubtaskRequ
 
     if (string.IsNullOrWhiteSpace(req.due_at))
         return Results.BadRequest(new { detail = "Hạn chót mục việc (ngày và giờ) không được để trống!" });
+
+    if (!DateTime.TryParse(req.due_at, out var parsedDueAt))
+        return Results.BadRequest(new { detail = "Định dạng hạn chót mục việc không hợp lệ!" });
+
+    if (parsedDueAt < DateTime.Today)
+        return Results.BadRequest(new { detail = "Hạn chót mục việc không thể đặt trong quá khứ!" });
+
+    if (!string.IsNullOrWhiteSpace((string?)task.planned_date) && DateTime.TryParse((string?)task.planned_date, out var taskPlannedDate))
+    {
+        if (parsedDueAt < taskPlannedDate.Date)
+            return Results.BadRequest(new { detail = $"Hạn chót mục việc ({parsedDueAt:dd/MM/yyyy HH:mm}) không thể đặt trước ngày bắt đầu nhiệm vụ ({taskPlannedDate:dd/MM/yyyy})!" });
+    }
+
+    if (!string.IsNullOrWhiteSpace((string?)task.deadline) && DateTime.TryParse((string?)task.deadline, out var taskDeadline))
+    {
+        if (parsedDueAt > taskDeadline)
+            return Results.BadRequest(new { detail = $"Hạn chót mục việc ({parsedDueAt:dd/MM/yyyy HH:mm}) không được vượt quá hạn chót của nhiệm vụ ({taskDeadline:dd/MM/yyyy HH:mm})!" });
+    }
 
     try
     {
@@ -701,7 +737,8 @@ app.MapPut("/api/subtasks/{id:long}", (long id, UpdateSubtaskRequest req, HttpCo
 
     using var conn = Database.GetConnection();
     var subtask = conn.QueryFirstOrDefault<dynamic>(@"
-        SELECT s.id, s.title, s.status AS subtask_status, s.quality_multiplier, s.task_id, t.title AS task_title, t.leader_id, t.status AS task_status 
+        SELECT s.id, s.title, s.status AS subtask_status, s.quality_multiplier, s.task_id, 
+               t.title AS task_title, t.planned_date, t.deadline, t.leader_id, t.status AS task_status 
         FROM subtasks s JOIN tasks t ON s.task_id = t.id 
         WHERE s.id = @id", new { id });
 
@@ -721,6 +758,25 @@ app.MapPut("/api/subtasks/{id:long}", (long id, UpdateSubtaskRequest req, HttpCo
 
     if (string.IsNullOrWhiteSpace(req.due_at))
         return Results.BadRequest(new { detail = "Hạn chót mục việc (ngày và giờ) không được để trống!" });
+
+    if (!DateTime.TryParse(req.due_at, out var parsedDueAt))
+        return Results.BadRequest(new { detail = "Định dạng hạn chót mục việc không hợp lệ!" });
+
+    string? subtaskStatus = (string?)subtask.subtask_status;
+    if (subtaskStatus != "FINISHED" && parsedDueAt < DateTime.Today)
+        return Results.BadRequest(new { detail = "Hạn chót mục việc không thể đặt trong quá khứ!" });
+
+    if (!string.IsNullOrWhiteSpace((string?)subtask.planned_date) && DateTime.TryParse((string?)subtask.planned_date, out var taskPlannedDate))
+    {
+        if (parsedDueAt < taskPlannedDate.Date)
+            return Results.BadRequest(new { detail = $"Hạn chót mục việc ({parsedDueAt:dd/MM/yyyy HH:mm}) không thể đặt trước ngày bắt đầu nhiệm vụ ({taskPlannedDate:dd/MM/yyyy})!" });
+    }
+
+    if (!string.IsNullOrWhiteSpace((string?)subtask.deadline) && DateTime.TryParse((string?)subtask.deadline, out var taskDeadline))
+    {
+        if (parsedDueAt > taskDeadline)
+            return Results.BadRequest(new { detail = $"Hạn chót mục việc ({parsedDueAt:dd/MM/yyyy HH:mm}) không được vượt quá hạn chót của nhiệm vụ ({taskDeadline:dd/MM/yyyy HH:mm})!" });
+    }
 
     int cpPoints = Math.Max(0, req.cp_points);
 
