@@ -105,6 +105,10 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(userData),
     }),
+  deleteUser: (userId) =>
+    request(`/users/${userId}`, {
+      method: "DELETE",
+    }),
 
   // Roles Management
   getRoles: () => request(`/roles?_t=${Date.now()}`),
@@ -323,6 +327,7 @@ export const api = {
 
   // SMTP Settings & Test Email
   getSmtpSettings: () => request("/settings/smtp"),
+  getNetworkInfo: () => request("/system/network-info"),
   updateSmtpSettings: (data) =>
     request("/settings/smtp", {
       method: "POST",
@@ -341,6 +346,8 @@ export const api = {
     const query = new URLSearchParams();
     if (params.work_date) query.append("work_date", params.work_date);
     if (params.shift_id) query.append("shift_id", params.shift_id);
+    if (params.start_date) query.append("start_date", params.start_date);
+    if (params.end_date) query.append("end_date", params.end_date);
     const qs = query.toString();
     return request(`/shifts/events${qs ? `?${qs}` : ""}`);
   },
@@ -349,8 +356,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify(data),
     }),
-  deleteShiftEvent: (id) =>
-    request(`/shifts/events/${id}`, {
+  deleteShiftEvent: (id, deleteSeries = false) =>
+    request(`/shifts/events/${id}${deleteSeries ? "?delete_series=true" : ""}`, {
       method: "DELETE",
     }),
   updateActualHours: (data) =>
@@ -499,6 +506,13 @@ export const api = {
   deleteSubtask: (id) =>
     request(`/subtasks/${id}`, {
       method: "DELETE",
+    }),
+  // Subtask Private Comments
+  getSubtaskComments: (subtaskId) => request(`/subtasks/${subtaskId}/comments?_t=${Date.now()}`),
+  addSubtaskComment: (subtaskId, content) =>
+    request(`/subtasks/${subtaskId}/comments`, {
+      method: "POST",
+      body: JSON.stringify({ content }),
     }),
 
   // Competency Evaluations

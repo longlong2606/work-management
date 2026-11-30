@@ -21,7 +21,9 @@ import {
   PauseCircle,
   PlayCircle,
   Edit3,
-  Mail
+  Mail,
+  MessageSquare,
+  Lock
 } from "lucide-react";
 
 function formatDeadline(deadlineStr) {
@@ -63,6 +65,57 @@ export function TasksPage() {
   // Modals
   const [selectedTask, setSelectedTask] = useState(null);
   const [taskDetail, setTaskDetail] = useState(null);
+
+  // Subtask private comments state
+  const [activeCommentSubtaskId, setActiveCommentSubtaskId] = useState(null);
+  const [subtaskComments, setSubtaskComments] = useState({});
+  const [loadingComments, setLoadingComments] = useState({});
+  const [commentInputs, setCommentInputs] = useState({});
+  const [sendingComment, setSendingComment] = useState({});
+
+  const toggleSubtaskComments = async (subtaskId) => {
+    if (activeCommentSubtaskId === subtaskId) {
+      setActiveCommentSubtaskId(null);
+      return;
+    }
+    setActiveCommentSubtaskId(subtaskId);
+    if (!subtaskComments[subtaskId]) {
+      try {
+        setLoadingComments(prev => ({ ...prev, [subtaskId]: true }));
+        const data = await api.getSubtaskComments(subtaskId);
+        setSubtaskComments(prev => ({ ...prev, [subtaskId]: data || [] }));
+      } catch (err) {
+        showToast(err.message || "Không thể tải trao đổi của mục việc!", "danger");
+      } finally {
+        setLoadingComments(prev => ({ ...prev, [subtaskId]: false }));
+      }
+    }
+  };
+
+  const handleSendComment = async (subtaskId) => {
+    const text = (commentInputs[subtaskId] || "").trim();
+    if (!text) return;
+    try {
+      setSendingComment(prev => ({ ...prev, [subtaskId]: true }));
+      const newComment = await api.addSubtaskComment(subtaskId, text);
+      setSubtaskComments(prev => ({
+        ...prev,
+        [subtaskId]: [...(prev[subtaskId] || []), newComment]
+      }));
+      setCommentInputs(prev => ({ ...prev, [subtaskId]: "" }));
+      if (taskDetail?.subtasks) {
+        setTaskDetail(prev => ({
+          ...prev,
+          subtasks: prev.subtasks.map(s => s.id === subtaskId ? { ...s, comments_count: (s.comments_count || 0) + 1 } : s)
+        }));
+      }
+      showToast("Đã gửi trao đổi thành công!");
+    } catch (err) {
+      showToast(err.message || "Gửi trao đổi thất bại!", "danger");
+    } finally {
+      setSendingComment(prev => ({ ...prev, [subtaskId]: false }));
+    }
+  };
   const [detailLoading, setDetailLoading] = useState(false);
   const [showCreateTaskModal, setShowCreateTaskModal] = useState(false);
   const [showAddSubtaskModal, setShowAddSubtaskModal] = useState(false);
@@ -81,7 +134,7 @@ export function TasksPage() {
   const canEditTask = (t) => {
     if (!t) return false;
     if (t.status === "FINISHED") return false;
-    return hasAdminRights || Boolean(user?.can_manage_tasks) || Number(t.leader_id) === Number(user?.id);
+    return hasAdminRights || Number(t.leader_id) === Number(user?.id);
   };
 
   const showToast = (text, type = "success") => {
@@ -231,8 +284,9 @@ export function TasksPage() {
     }
   };
 
-  const handleFinishTask = async (taskId) => {
-    if (taskDetail?.task?.status === "POSTPONED") {
+  const handleFinishTask = async (taskId, taskObj = null) => {
+    const currentTask = taskObj || (taskDetail?.task?.id === taskId ? taskDetail.task : null);
+    if (currentTask?.status === "POSTPONED") {
       showToast("Nhiệm vụ đang bị tạm hoãn, không thể hoàn thành! Vui lòng dừng tạm hoãn và cập nhật lịch trước khi nghiệm thu.", "danger");
       return;
     }
@@ -861,6 +915,33 @@ export function TasksPage() {
                   </button>
 
                   <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    {canEditTask(task) && task.status !== "POSTPONED" && task.status !== "FINISHED" && (
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleFinishTask(task.id, task);
+                        }}
+                        style={{
+                          background: percent === 100 ? "#10b981" : "#f0fdf4",
+                          border: `1.5px solid ${percent === 100 ? "#059669" : "#86efac"}`,
+                          color: percent === 100 ? "#ffffff" : "#166534",
+                          padding: "6px 10px",
+                          borderRadius: 8,
+                          fontSize: 11,
+                          fontWeight: 700,
+                          cursor: "pointer",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 4,
+                          boxShadow: percent === 100 ? "0 2px 6px rgba(16, 185, 129, 0.35)" : "none",
+                        }}
+                        title={percent === 100 ? "Tiến độ đã đạt 100%! Bấm để nghiệm thu và kết thúc nhiệm vụ lớn" : "Nghiệm thu hoàn thành nhiệm vụ"}
+                      >
+                        <Award size={12} />
+                        <span>Hoàn thành</span>
+                      </button>
+                    )}
+
                     {canEditTask(task) && task.status !== "FINISHED" && (
                       <button
                         onClick={(e) => {
@@ -996,31 +1077,6 @@ export function TasksPage() {
                 </h2>
               </div>
               <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-                {canEditTask(taskDetail?.task || selectedTask) && (taskDetail?.task || selectedTask)?.status !== "FINISHED" && (
-                  <button
-                    onClick={() => setEditingTask(taskDetail?.task || selectedTask)}
-                    className="task-header-edit-btn"
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 6,
-                      background: "#eff6ff",
-                      color: "#1d4ed8",
-                      border: "1px solid #bfdbfe",
-                      padding: "7px 14px",
-                      borderRadius: 8,
-                      fontSize: 12.5,
-                      fontWeight: 700,
-                      cursor: "pointer",
-                      whiteSpace: "nowrap",
-                      transition: "all 0.15s ease",
-                    }}
-                    title="Chỉnh sửa thông tin nhiệm vụ lớn"
-                  >
-                    <Edit3 size={14} style={{ flexShrink: 0 }} />
-                    <span className="task-header-edit-text">Chỉnh Sửa Nhiệm Vụ</span>
-                  </button>
-                )}
                 <button
                   onClick={() => {
                     setSelectedTask(null);
@@ -1056,9 +1112,9 @@ export function TasksPage() {
               const percent = totalSub === 0 ? 0 : Math.round((finishedSub / totalSub) * 100);
               const isTaskFinished = taskDetail.task.status === "FINISHED";
               const isTaskLeader = Number(taskDetail.task.leader_id) === Number(user?.id);
-              // Người phụ trách nhiệm vụ (Leader phụ trách hoặc Admin) - chỉ khi nhiệm vụ chưa hoàn thành:
-              const isPersonInCharge = !isTaskFinished && (isAdmin || isTaskLeader);
-              const canManageTaskSubtasks = !isTaskFinished && (isPersonInCharge || Boolean(user?.can_manage_tasks));
+              // Người phụ trách nhiệm vụ (Leader phụ trách hoặc Admin):
+              const isPersonInCharge = isAdmin || isTaskLeader;
+              const canManageTaskSubtasks = !isTaskFinished && isPersonInCharge;
               const taskTotalCp = Number(taskDetail.task.total_cp) || 0;
               const allocatedCp = subtasks.reduce((sum, s) => sum + (Number(s.cp_points) || 0), 0);
               const remainingCp = taskTotalCp - allocatedCp;
@@ -1378,7 +1434,7 @@ export function TasksPage() {
                           </button>
                         )}
 
-                        {isAdmin && taskDetail.task.status !== "FINISHED" && (
+                        {(isAdmin || isTaskLeader) && taskDetail.task.status !== "FINISHED" && (
                           <button
                             onClick={() => handleDeleteTask(taskDetail.task.id)}
                             className="task-action-btn"
@@ -1476,6 +1532,7 @@ export function TasksPage() {
                       <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                         {subtasks.map((sub, idx) => {
                           const isAssignedToMe = sub.assignees?.some((a) => Number(a.user_id) === Number(user?.id));
+                          const canViewComments = isAssignedToMe || isTaskLeader || isPersonInCharge || isAdmin;
 
                           let statusBadge = { label: "Đang làm", bg: "#eff6ff", color: "#1d4ed8", border: "#bfdbfe" };
                           if (sub.status === "PENDING") {
@@ -1685,6 +1742,34 @@ export function TasksPage() {
                                           <span>Hạn: {sub.due_at}</span>
                                         </div>
                                       )}
+
+                                      {canViewComments && (
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            toggleSubtaskComments(sub.id);
+                                          }}
+                                          style={{
+                                            display: "inline-flex",
+                                            alignItems: "center",
+                                            gap: 4.5,
+                                            fontSize: 11,
+                                            fontWeight: 600,
+                                            color: activeCommentSubtaskId === sub.id ? "#1d4ed8" : "#475569",
+                                            background: activeCommentSubtaskId === sub.id ? "#eff6ff" : "#f8fafc",
+                                            border: `1px solid ${activeCommentSubtaskId === sub.id ? "#bfdbfe" : "#cbd5e1"}`,
+                                            padding: "2px 8px",
+                                            borderRadius: 5,
+                                            cursor: "pointer",
+                                            transition: "all 0.15s ease",
+                                          }}
+                                          title="Kênh trao đổi: Dành cho Người phụ trách nhiệm vụ và người thực hiện mục việc này"
+                                        >
+                                          <MessageSquare size={12} color={activeCommentSubtaskId === sub.id ? "#2563eb" : "#64748b"} />
+                                          <span>Trao đổi{sub.comments_count > 0 ? ` (${sub.comments_count})` : ""}</span>
+                                        </button>
+                                      )}
                                     </div>
                                   </div>
                                 </div>
@@ -1845,20 +1930,20 @@ export function TasksPage() {
                                   )}
 
                                   {/* Edit subtask button */}
-                                  {isPersonInCharge && sub.status !== "FINISHED" && sub.status !== "REJECTED" && (
+                                  {isPersonInCharge && sub.status !== "REJECTED" && (
                                     <button
                                       onClick={() => setEditingSubtask(sub)}
                                       style={{
-                                        background: "#f8fafc",
-                                        border: "1px solid #cbd5e1",
-                                        color: "#475569",
+                                        background: sub.status === "FINISHED" ? "#ecfdf5" : "#f8fafc",
+                                        border: `1px solid ${sub.status === "FINISHED" ? "#a7f3d0" : "#cbd5e1"}`,
+                                        color: sub.status === "FINISHED" ? "#047857" : "#475569",
                                         padding: "6px 10px",
                                         borderRadius: 8,
                                         fontSize: 12,
                                         fontWeight: 600,
                                         cursor: "pointer",
                                       }}
-                                      title="Sửa thông tin mục checklist"
+                                      title={sub.status === "FINISHED" ? "Sửa thông tin / điều chỉnh lại điểm CP mục việc đã hoàn thành" : "Sửa thông tin mục checklist"}
                                     >
                                       ✏️ Sửa
                                     </button>
@@ -1884,6 +1969,131 @@ export function TasksPage() {
                                 </div>
                                 )}
                               </div>
+
+                              {/* KHUNG TRAO ĐỔI RIÊNG TƯ THEO MỤC VIỆC (SUBTASK) */}
+                              {activeCommentSubtaskId === sub.id && canViewComments && (
+                                <div
+                                  style={{
+                                    marginTop: 12,
+                                    paddingTop: 12,
+                                    borderTop: "1px dashed #cbd5e1",
+                                    display: "flex",
+                                    flexDirection: "column",
+                                    gap: 10,
+                                  }}
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+                                    <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5, fontWeight: 700, color: "#1e40af" }}>
+                                      <MessageSquare size={13} color="#2563eb" />
+                                      <span>💬 Kênh trao đổi: Người phụ trách & Người thực hiện</span>
+                                    </div>
+                                    <span style={{ fontSize: 10.5, color: "#64748b", fontStyle: "italic" }}>
+                                      Trao đổi trực tiếp trên hệ thống giữa Trưởng nhóm và nhân sự phụ trách mục việc
+                                    </span>
+                                  </div>
+
+                                  {/* Danh sách tin nhắn trao đổi */}
+                                  <div
+                                    style={{
+                                      maxHeight: 220,
+                                      overflowY: "auto",
+                                      display: "flex",
+                                      flexDirection: "column",
+                                      gap: 8,
+                                      padding: "10px",
+                                      background: "#f8fafc",
+                                      borderRadius: 8,
+                                      border: "1px solid #f1f5f9",
+                                    }}
+                                  >
+                                    {loadingComments[sub.id] ? (
+                                      <div style={{ textAlign: "center", padding: "14px", color: "#94a3b8", fontSize: 12 }}>
+                                        Đang tải các trao đổi...
+                                      </div>
+                                    ) : (subtaskComments[sub.id] || []).length === 0 ? (
+                                      <div style={{ textAlign: "center", padding: "16px 12px", color: "#64748b", fontSize: 12, fontStyle: "italic" }}>
+                                        💬 Chưa có trao đổi nào. Người phụ trách hoặc người thực hiện có thể đặt câu hỏi, hướng dẫn hoặc trao đổi làm rõ tại đây.
+                                      </div>
+                                    ) : (
+                                      subtaskComments[sub.id].map((c) => {
+                                        const isMyComment = Number(c.user_id) === Number(user?.id);
+                                        return (
+                                          <div
+                                            key={c.id}
+                                            style={{
+                                              display: "flex",
+                                              flexDirection: "column",
+                                              alignItems: isMyComment ? "flex-end" : "flex-start",
+                                              gap: 3,
+                                            }}
+                                          >
+                                            <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 10.5, color: "#64748b" }}>
+                                              <strong style={{ color: isMyComment ? "#1d4ed8" : "#334155" }}>
+                                                {c.full_name || c.username} {isMyComment ? "(Tôi)" : ""}
+                                              </strong>
+                                              <span>• {c.created_at ? new Date(c.created_at).toLocaleString("vi-VN", { hour: "2-digit", minute: "2-digit", day: "2-digit", month: "2-digit" }) : ""}</span>
+                                            </div>
+                                            <div
+                                              style={{
+                                                maxWidth: "85%",
+                                                padding: "8px 13px",
+                                                borderRadius: 10,
+                                                fontSize: 12,
+                                                lineHeight: 1.5,
+                                                background: isMyComment ? "#2563eb" : "#ffffff",
+                                                color: isMyComment ? "#ffffff" : "#1e293b",
+                                                border: isMyComment ? "none" : "1px solid #e2e8f0",
+                                                boxShadow: isMyComment ? "0 1px 2px rgba(37,99,235,0.2)" : "0 1px 2px rgba(0,0,0,0.03)",
+                                                whiteSpace: "pre-wrap",
+                                                wordBreak: "break-word",
+                                              }}
+                                            >
+                                              {c.content}
+                                            </div>
+                                          </div>
+                                        );
+                                      })
+                                    )}
+                                  </div>
+
+                                  {/* Ô nhập tin nhắn */}
+                                  <div style={{ display: "flex", gap: 6 }}>
+                                    <input
+                                      type="text"
+                                      className="form-input"
+                                      placeholder={isPersonInCharge ? "Nhập phản hồi / hướng dẫn cho người thực hiện mục việc... (Enter để gửi)" : "Nhập câu hỏi hoặc trao đổi cho mục việc này... (Enter để gửi)"}
+                                      value={commentInputs[sub.id] || ""}
+                                      onChange={(e) => setCommentInputs((prev) => ({ ...prev, [sub.id]: e.target.value }))}
+                                      onKeyDown={(e) => {
+                                        if (e.key === "Enter" && !e.shiftKey) {
+                                          e.preventDefault();
+                                          handleSendComment(sub.id);
+                                        }
+                                      }}
+                                      disabled={sendingComment[sub.id]}
+                                      style={{ flex: 1, fontSize: 12, padding: "7px 12px" }}
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => handleSendComment(sub.id)}
+                                      disabled={sendingComment[sub.id] || !(commentInputs[sub.id] || "").trim()}
+                                      className="btn btn-primary"
+                                      style={{
+                                        padding: "7px 15px",
+                                        fontSize: 12,
+                                        fontWeight: 600,
+                                        display: "flex",
+                                        alignItems: "center",
+                                        gap: 5,
+                                      }}
+                                    >
+                                      <Send size={12} />
+                                      <span>{sendingComment[sub.id] ? "Đang gửi..." : "Gửi"}</span>
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
                             </div>
                           );
                         })}
@@ -2264,7 +2474,7 @@ export function TasksPage() {
       )}
 
       {/* ================= MODAL: EDIT / REASSIGN SUBTASK ================= */}
-      {editingSubtask && taskDetail?.task?.status !== "FINISHED" && (
+      {editingSubtask && (isAdmin || Number(taskDetail?.task?.leader_id) === Number(user?.id)) && (
         <EditSubtaskModal
           isOpen={!!editingSubtask}
           onClose={() => setEditingSubtask(null)}
@@ -3496,10 +3706,14 @@ function EditSubtaskModal({ isOpen, onClose, subtask, taskDeadline, allMembers =
         assignee_ids: selectedAssignees,
         cp_points: Math.max(0, parseInt(cpPoints) || 0),
       });
+      const isFinished = subtask.status === "FINISHED";
       const assigneeNames = selectedMemberList
         .map((m) => `${m.full_name}${m.email ? ` (${m.email})` : ' (chưa cấu hình email)'}`)
         .join(", ");
-      onSuccess(`Đã cập nhật mục việc "${title.trim()}" & gửi email thông báo tới: ${assigneeNames}!`);
+      const successMsg = isFinished
+        ? `Đã cập nhật mục việc "${title.trim()}" & điều chỉnh lại điểm CP (${cpPoints} CP) thành công!`
+        : `Đã cập nhật mục việc "${title.trim()}" & gửi email thông báo tới: ${assigneeNames}!`;
+      onSuccess(successMsg);
       onClose();
     } catch (err) {
       setError(err.message || "Lỗi khi cập nhật mục việc.");
@@ -3541,7 +3755,7 @@ function EditSubtaskModal({ isOpen, onClose, subtask, taskDeadline, allMembers =
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 18 }}>
           <h3 style={{ fontSize: 18, fontWeight: 700, color: "#1e293b", margin: 0, display: "flex", alignItems: "center", gap: 8 }}>
             <span>{wasRejected ? "🔄" : "✏️"}</span>
-            <span>{wasRejected ? "Giao Lại Mục Việc Bị Từ Chối" : "Chỉnh Sửa Mục Việc"}</span>
+            <span>{wasRejected ? "Giao Lại Mục Việc Bị Từ Chối" : subtask.status === "FINISHED" ? "Chỉnh Sửa Mục Việc (Đã Hoàn Thành)" : "Chỉnh Sửa Mục Việc"}</span>
           </h3>
           <button onClick={onClose} style={{ background: "none", border: "none", cursor: "pointer", color: "#64748b" }}>
             <X size={20} />
@@ -3554,6 +3768,15 @@ function EditSubtaskModal({ isOpen, onClose, subtask, taskDeadline, allMembers =
             <div style={{ fontStyle: "italic" }}>"{subtask.reject_reason || "Không ghi rõ lý do"}"</div>
             <div style={{ fontSize: 12, marginTop: 4, color: "#7f1d1d" }}>
               Khi bạn đổi người hoặc lưu lại, mục việc sẽ được chuyển về <strong>Chờ tiếp nhận</strong> để nhân sự mới xác nhận.
+            </div>
+          </div>
+        )}
+
+        {subtask.status === "FINISHED" && (
+          <div style={{ marginBottom: 14, padding: "10px 14px", background: "#f0fdf4", borderRadius: 10, border: "1px solid #bbf7d0", fontSize: 13, color: "#166534" }}>
+            <div style={{ fontWeight: 700, marginBottom: 2 }}>🟢 Mục việc này đã hoàn thành:</div>
+            <div style={{ fontSize: 12 }}>
+              Bạn có thể điều chỉnh lại điểm CP hoặc thông tin giao việc. Sau khi lưu, hệ thống sẽ tự động cập nhật lại điểm CP được ghi nhận cho người phụ trách.
             </div>
           </div>
         )}
@@ -4078,6 +4301,7 @@ function EditTaskCpModal({ isOpen, onClose, task, currentAllocatedCp = 0, onSucc
 
 /* ================= MODAL: EDIT ROOT TASK (CHỈNH SỬA NHIỆM VỤ LỚN) ================= */
 function EditTaskModal({ isOpen, onClose, task, allMembers = [], currentAllocatedCp = 0, onSuccess }) {
+  const { user: currentUser } = useAuth();
   const [title, setTitle] = useState(task?.title || "");
   const [description, setDescription] = useState(task?.description || "");
   const [taskType, setTaskType] = useState(task?.task_type || "RESEARCH");
@@ -4158,10 +4382,10 @@ function EditTaskModal({ isOpen, onClose, task, allMembers = [], currentAllocate
         leader_id: leaderId ? parseInt(leaderId) : task.leader_id,
         total_cp: Math.max(0, parseInt(totalCp) || 0),
       });
-      const leaderChanged = Number(leaderId) !== Number(task.leader_id);
-      const newLeader = leaderMembers.find((m) => Number(m.id) === Number(leaderId));
-      if (leaderChanged && newLeader) {
-        onSuccess(`Đã cập nhật nhiệm vụ & gửi email thông báo cho Trưởng nhóm mới: ${newLeader.full_name} (${newLeader.email || 'chưa có email'})!`);
+      const isAssignedToOther = Number(leaderId) !== Number(currentUser?.id);
+      const targetLeader = leaderMembers.find((m) => Number(m.id) === Number(leaderId));
+      if (isAssignedToOther && targetLeader) {
+        onSuccess(`Đã cập nhật nhiệm vụ & gửi email cho ${targetLeader.full_name} (${targetLeader.email || 'chưa có email'}) kèm email xác nhận đến hòm thư của bạn!`);
       } else {
         onSuccess("Đã cập nhật thông tin nhiệm vụ thành công!");
       }
@@ -4387,6 +4611,28 @@ function EditTaskModal({ isOpen, onClose, task, allMembers = [], currentAllocate
                   <small style={{ color: "#ef4444", fontSize: 11.5, marginTop: 4, display: "block" }}>
                     ⚠️ Hệ thống chưa có thành viên nào mang vai trò Leader. Vui lòng phân quyền vai trò Trưởng nhóm (Leader) trong trang Quản lý Nhân sự.
                   </small>
+                )}
+                {Number(leaderId) !== Number(currentUser?.id) && (
+                  <div
+                    style={{
+                      marginTop: 8,
+                      fontSize: 12,
+                      color: "#1d4ed8",
+                      background: "#eff6ff",
+                      border: "1px solid #bfdbfe",
+                      padding: "8px 12px",
+                      borderRadius: 8,
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      lineHeight: 1.4,
+                    }}
+                  >
+                    <Mail size={15} style={{ flexShrink: 0, color: "#2563eb" }} />
+                    <span>
+                      Khi lưu thay đổi, hệ thống sẽ tự động gửi email cho Trưởng nhóm được giao và <strong>gửi một email xác nhận đến hòm thư của bạn ({currentUser?.email || "email tài khoản"})</strong>.
+                    </span>
+                  </div>
                 )}
               </div>
             </div>

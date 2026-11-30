@@ -220,6 +220,22 @@ app.MapGet("/api/tasks/{id:long}", (long id, HttpContext ctx) =>
         }
     }
 
+    var commentsCountDict = new Dictionary<long, int>();
+    if (subtaskIds.Any())
+    {
+        string ids = string.Join(",", subtaskIds);
+        try
+        {
+            var commentCounts = conn.Query<(long subtask_id, int count)>($@"
+                SELECT subtask_id, COUNT(1) AS count 
+                FROM subtask_comments 
+                WHERE subtask_id IN ({ids}) 
+                GROUP BY subtask_id").ToList();
+            foreach (var c in commentCounts) commentsCountDict[c.subtask_id] = c.count;
+        }
+        catch { }
+    }
+
     var subtasks = subtasksRaw.Select(s => new
     {
         id = Convert.ToInt64(s.id),
@@ -239,6 +255,7 @@ app.MapGet("/api/tasks/{id:long}", (long id, HttpContext ctx) =>
         updated_at = (string?)s.updated_at?.ToString(),
         cp_points = Convert.ToInt32(s.cp_points),
         quality_multiplier = Convert.ToDouble(s.quality_multiplier),
+        comments_count = commentsCountDict.ContainsKey(Convert.ToInt64(s.id)) ? commentsCountDict[Convert.ToInt64(s.id)] : 0,
         assignees = assigneesDict.ContainsKey(Convert.ToInt64(s.id)) ? assigneesDict[Convert.ToInt64(s.id)] : new List<dynamic>()
     }).ToList();
 
@@ -330,8 +347,9 @@ app.MapPut("/api/tasks/{id:long}", (long id, UpdateTaskRequest req, HttpContext 
         return Results.BadRequest(new { detail = "Nhiệm vụ đã hoàn thành và lưu trữ, chỉ có thể xem chi tiết chứ không thể chỉnh sửa!" });
 
     long? existingLeaderId = existing.leader_id != null ? Convert.ToInt64(existing.leader_id) : (long?)null;
-    if (currentUser.role != "admin" && !currentUser.can_manage_tasks && (!existingLeaderId.HasValue || existingLeaderId.Value != currentUser.id))
-        return Results.StatusCode(403);
+    bool isTaskLeader = existingLeaderId.HasValue && existingLeaderId.Value == currentUser.id;
+    if (currentUser.role != "admin" && !isTaskLeader)
+        return Results.Json(new { detail = "Chỉ người phụ trách được giao nhiệm vụ này (Leader) hoặc Quản trị viên mới có quyền chỉnh sửa nhiệm vụ!" }, statusCode: 403);
 
     if (string.IsNullOrWhiteSpace(req.title))
         return Results.BadRequest(new { detail = "Tiêu đề nhiệm vụ không được để trống!" });
@@ -373,18 +391,27 @@ app.MapPut("/api/tasks/{id:long}", (long id, UpdateTaskRequest req, HttpContext 
         {
             conn.Execute("INSERT INTO notifications (target_user_id, sender_id, title, message, type, related_id) VALUES (@uid, @senderId, @title, @msg, 'task', @taskId)",
                 new { uid = targetLeaderId, senderId = currentUser.id, title = "Chuyển giao quyền phụ trách nhiệm vụ", msg = $"Bạn vừa được chỉ định làm Trưởng nhóm phụ trách nhiệm vụ \"{req.title.Trim()}\".", taskId = id });
-
-            EmailService.SendTaskAssignedNotification(
-                id,
-                targetLeaderId,
-                req.title.Trim(),
-                string.IsNullOrWhiteSpace(req.task_type) ? "RESEARCH" : req.task_type.Trim(),
-                req.description?.Trim(),
-                string.IsNullOrWhiteSpace(req.deadline) ? "" : req.deadline.Trim(),
-                totalCp,
-                req.location?.Trim(),
-                currentUser.full_name);
         }
+        else if (targetLeaderId != currentUser.id)
+        {
+            conn.Execute("INSERT INTO notifications (target_user_id, sender_id, title, message, type, related_id) VALUES (@uid, @senderId, @title, @msg, 'task', @taskId)",
+                new { uid = targetLeaderId, senderId = currentUser.id, title = "Cập nhật thông tin nhiệm vụ", msg = $"Nhiệm vụ \"{req.title.Trim()}\" do bạn phụ trách vừa được {currentUser.full_name} cập nhật.", taskId = id });
+        }
+
+        // Gửi email thông báo cập nhật nhiệm vụ lớn:
+        // Gửi cho Trưởng nhóm (người khác) VÀ gửi mail xác nhận cho người chỉnh sửa ("trong phần chỉnh sửa lớn khi tôi chỉnh sửa xong cho người khác cũng sẽ gửi mail cho tôi")
+        EmailService.SendTaskUpdatedNotification(
+            id,
+            targetLeaderId,
+            currentUser.id,
+            req.title.Trim(),
+            string.IsNullOrWhiteSpace(req.task_type) ? "RESEARCH" : req.task_type.Trim(),
+            req.description?.Trim(),
+            string.IsNullOrWhiteSpace(req.deadline) ? "" : req.deadline.Trim(),
+            totalCp,
+            req.location?.Trim(),
+            currentUser.full_name,
+            leaderChanged);
 
         return Results.Ok(new { message = "Đã cập nhật thông tin nhiệm vụ thành công!" });
     }
@@ -467,12 +494,10 @@ app.MapPost("/api/tasks/{id:long}/finish", (long id, HttpContext ctx) =>
 
     long? leaderId = task.leader_id != null ? Convert.ToInt64(task.leader_id) : (long?)null;
     bool isTaskLeader = leaderId.HasValue && leaderId.Value == currentUser.id;
-    bool canFinishTask = currentUser.role == "admin" 
-        || isTaskLeader 
-        || currentUser.can_manage_tasks;
+    bool canFinishTask = currentUser.role == "admin" || isTaskLeader;
 
     if (!canFinishTask)
-        return Results.Json(new { detail = "Chỉ người phụ trách nhiệm vụ này hoặc Quản trị viên mới có quyền nghiệm thu hoàn thành toàn bộ nhiệm vụ!" }, statusCode: 403);
+        return Results.Json(new { detail = "Chỉ người phụ trách được giao nhiệm vụ này (Leader) hoặc Quản trị viên mới có quyền nghiệm thu hoàn thành toàn bộ nhiệm vụ!" }, statusCode: 403);
 
     var subtaskStats = conn.QueryFirstOrDefault<dynamic>(@"
         SELECT 
@@ -676,17 +701,20 @@ app.MapPut("/api/subtasks/{id:long}", (long id, UpdateSubtaskRequest req, HttpCo
 
     using var conn = Database.GetConnection();
     var subtask = conn.QueryFirstOrDefault<dynamic>(@"
-        SELECT s.id, s.title, s.task_id, t.title AS task_title, t.leader_id, t.status AS task_status 
+        SELECT s.id, s.title, s.status AS subtask_status, s.quality_multiplier, s.task_id, t.title AS task_title, t.leader_id, t.status AS task_status 
         FROM subtasks s JOIN tasks t ON s.task_id = t.id 
         WHERE s.id = @id", new { id });
 
     if (subtask == null) return Results.NotFound(new { detail = "Mục checklist không tồn tại!" });
 
-    if ((string)subtask.task_status == "FINISHED")
-        return Results.BadRequest(new { detail = "Nhiệm vụ đã hoàn thành, chỉ có thể xem chứ không thể chỉnh sửa mục việc!" });
     long? subtaskLeaderId = subtask.leader_id != null ? Convert.ToInt64(subtask.leader_id) : (long?)null;
-    if (currentUser.role != "admin" && !currentUser.can_manage_tasks && !currentUser.can_manage_cp && (!subtaskLeaderId.HasValue || subtaskLeaderId.Value != currentUser.id))
-        return Results.StatusCode(403);
+    bool isLeaderOrAdmin = currentUser.role == "admin" || (subtaskLeaderId.HasValue && subtaskLeaderId.Value == currentUser.id);
+
+    if (!isLeaderOrAdmin)
+        return Results.Json(new { detail = "Chỉ người phụ trách nhiệm vụ này (Leader) hoặc Quản trị viên mới có quyền chỉnh sửa mục việc và điều chỉnh điểm CP!" }, statusCode: 403);
+
+    if ((string)subtask.task_status == "FINISHED" && !isLeaderOrAdmin)
+        return Results.BadRequest(new { detail = "Nhiệm vụ đã hoàn thành, chỉ có Người phụ trách hoặc Quản trị viên mới có thể điều chỉnh mục việc!" });
 
     if (string.IsNullOrWhiteSpace(req.title))
         return Results.BadRequest(new { detail = "Tiêu đề không được để trống!" });
@@ -716,6 +744,7 @@ app.MapPut("/api/subtasks/{id:long}", (long id, UpdateSubtaskRequest req, HttpCo
                 cpPoints
             });
 
+        bool isSubtaskFinished = (string)subtask.subtask_status == "FINISHED";
         var assigneesToNotify = new List<(long userId, int contributionPct)>();
 
         if (req.assignee_contributions != null && req.assignee_contributions.Any())
@@ -736,13 +765,16 @@ app.MapPut("/api/subtasks/{id:long}", (long id, UpdateSubtaskRequest req, HttpCo
                 conn.Execute("INSERT INTO subtask_assignees (subtask_id, user_id, contribution_pct) VALUES (@id, @uid, @pct) ON CONFLICT (subtask_id, user_id) DO UPDATE SET contribution_pct = EXCLUDED.contribution_pct",
                     new { id, uid = ac.user_id, pct = ac.contribution_pct });
 
-                bool isNew = !existingAssigneeIds.Contains(ac.user_id);
-                if (isNew || assigneesChanged)
+                if (!isSubtaskFinished)
                 {
-                    conn.Execute("INSERT INTO notifications (target_user_id, sender_id, title, message, type, related_id) VALUES (@uid, @senderId, @title, @msg, 'task', @taskId)",
-                        new { uid = ac.user_id, senderId = currentUser.id, title = "Mục việc mới cần tiếp nhận", msg = $"Bạn vừa được giao mục việc \"{req.title.Trim()}\" ({cpPoints} CP). Vui lòng xác nhận tiếp nhận hoặc từ chối.", taskId = (long)subtask.task_id });
-                    
-                    assigneesToNotify.Add((ac.user_id, ac.contribution_pct));
+                    bool isNew = !existingAssigneeIds.Contains(ac.user_id);
+                    if (isNew || assigneesChanged)
+                    {
+                        conn.Execute("INSERT INTO notifications (target_user_id, sender_id, title, message, type, related_id) VALUES (@uid, @senderId, @title, @msg, 'task', @taskId)",
+                            new { uid = ac.user_id, senderId = currentUser.id, title = "Mục việc mới cần tiếp nhận", msg = $"Bạn vừa được giao mục việc \"{req.title.Trim()}\" ({cpPoints} CP). Vui lòng xác nhận tiếp nhận hoặc từ chối.", taskId = (long)subtask.task_id });
+                        
+                        assigneesToNotify.Add((ac.user_id, ac.contribution_pct));
+                    }
                 }
             }
         }
@@ -764,18 +796,69 @@ app.MapPut("/api/subtasks/{id:long}", (long id, UpdateSubtaskRequest req, HttpCo
                 conn.Execute("INSERT INTO subtask_assignees (subtask_id, user_id, contribution_pct) VALUES (@id, @uid, @defaultPct) ON CONFLICT (subtask_id, user_id) DO NOTHING",
                     new { id, uid, defaultPct });
 
-                bool isNew = !existingAssigneeIds.Contains(uid);
-                if (isNew || assigneesChanged)
+                if (!isSubtaskFinished)
                 {
-                    conn.Execute("INSERT INTO notifications (target_user_id, sender_id, title, message, type, related_id) VALUES (@uid, @senderId, @title, @msg, 'task', @taskId)",
-                        new { uid, senderId = currentUser.id, title = "Mục việc mới cần tiếp nhận", msg = $"Bạn vừa được giao mục việc \"{req.title.Trim()}\" ({cpPoints} CP). Vui lòng xác nhận tiếp nhận hoặc từ chối.", taskId = (long)subtask.task_id });
+                    bool isNew = !existingAssigneeIds.Contains(uid);
+                    if (isNew || assigneesChanged)
+                    {
+                        conn.Execute("INSERT INTO notifications (target_user_id, sender_id, title, message, type, related_id) VALUES (@uid, @senderId, @title, @msg, 'task', @taskId)",
+                            new { uid, senderId = currentUser.id, title = "Mục việc mới cần tiếp nhận", msg = $"Bạn vừa được giao mục việc \"{req.title.Trim()}\" ({cpPoints} CP). Vui lòng xác nhận tiếp nhận hoặc từ chối.", taskId = (long)subtask.task_id });
 
-                    assigneesToNotify.Add((uid, defaultPct));
+                        assigneesToNotify.Add((uid, defaultPct));
+                    }
                 }
             }
         }
 
-        if (assigneesToNotify.Any())
+        // Tự động tính toán lại và cập nhật điểm CP nếu mục việc này đã hoàn thành
+        if (isSubtaskFinished)
+        {
+            double qMultiplier = subtask.quality_multiplier != null && Convert.ToDouble(subtask.quality_multiplier) > 0 
+                ? Convert.ToDouble(subtask.quality_multiplier) 
+                : 1.0;
+
+            // Xóa giao dịch điểm thưởng dương cũ để cập nhật lại theo điểm mới (giữ lại phạt cp_earned < 0 nếu có)
+            conn.Execute("DELETE FROM cp_transactions WHERE subtask_id = @id AND cp_earned > 0", new { id });
+
+            if (cpPoints > 0)
+            {
+                var assignees = conn.Query<dynamic>(@"
+                    SELECT sa.user_id, COALESCE(sa.contribution_pct, 100) AS contribution_pct, u.role
+                    FROM subtask_assignees sa
+                    JOIN users u ON sa.user_id = u.id
+                    WHERE sa.subtask_id = @id", new { id }).ToList();
+
+                foreach (var a in assignees)
+                {
+                    if ((string)a.role == "admin") continue; // Không tích lũy điểm CP cho Quản trị viên (Admin)
+
+                    long uId = Convert.ToInt64(a.user_id);
+                    int pct = Convert.ToInt32(a.contribution_pct);
+                    double cpEarned = Math.Round(cpPoints * (pct / 100.0) * qMultiplier, 1);
+                    conn.Execute(@"
+                        INSERT INTO cp_transactions (user_id, subtask_id, cp_earned, contribution_pct, cp_points_base, quality_multiplier, awarded_at)
+                        VALUES (@uId, @id, @cpEarned, @pct, @cpPoints, @qMultiplier, CURRENT_TIMESTAMP)",
+                        new { uId, id, cpEarned, pct, cpPoints, qMultiplier });
+
+                    if (uId != currentUser.id)
+                    {
+                        conn.Execute(@"
+                            INSERT INTO notifications (target_user_id, sender_id, title, message, type, related_id)
+                            VALUES (@uId, @senderId, @title, @msg, 'task', @taskId)",
+                            new
+                            {
+                                uId,
+                                senderId = currentUser.id,
+                                title = "Điều chỉnh điểm CP mục việc",
+                                msg = $"Người phụ trách đã cập nhật lại điểm mục việc \"{req.title.Trim()}\". Điểm CP ghi nhận mới: +{cpEarned} CP.",
+                                taskId = (long)subtask.task_id
+                            });
+                    }
+                }
+            }
+        }
+
+        if (!isSubtaskFinished && assigneesToNotify.Any())
         {
             string parentTitle = subtask?.task_title != null ? (string)subtask.task_title : "";
             EmailService.SendSubtaskAssignedNotification(
@@ -789,7 +872,11 @@ app.MapPut("/api/subtasks/{id:long}", (long id, UpdateSubtaskRequest req, HttpCo
                 currentUser.full_name);
         }
 
-        return Results.Ok(new { message = "Đã cập nhật mục checklist thành công!" });
+        string returnMsg = isSubtaskFinished
+            ? $"Đã cập nhật mục việc và tính toán lại điểm CP ({cpPoints} CP) cho người phụ trách!"
+            : "Đã cập nhật mục checklist thành công!";
+
+        return Results.Ok(new { message = returnMsg });
     }
     catch (Exception ex)
     {
@@ -1188,6 +1275,114 @@ app.MapDelete("/api/subtasks/{id:long}", (long id, HttpContext ctx) =>
         tx.Rollback();
         return Results.Problem(detail: "Lỗi khi xóa mục checklist: " + ex.Message, statusCode: 500);
     }
+});
+
+// ================= SUBTASK PRIVATE COMMENTS =================
+app.MapGet("/api/subtasks/{subtaskId:long}/comments", (long subtaskId, HttpContext ctx) =>
+{
+    var currentUser = AuthService.GetCurrentUser(ctx);
+    if (currentUser == null) return Results.Unauthorized();
+
+    using var conn = Database.GetConnection();
+    var subtask = conn.QueryFirstOrDefault<dynamic>(@"
+        SELECT s.id, s.task_id, s.title, t.title AS task_title, t.leader_id, t.created_by
+        FROM subtasks s
+        JOIN tasks t ON s.task_id = t.id
+        WHERE s.id = @subtaskId", new { subtaskId });
+
+    if (subtask == null) return Results.NotFound(new { detail = "Mục việc không tồn tại!" });
+
+    long? leaderId = subtask.leader_id != null ? Convert.ToInt64(subtask.leader_id) : (long?)null;
+    long? createdBy = subtask.created_by != null ? Convert.ToInt64(subtask.created_by) : (long?)null;
+
+    bool isAssignee = conn.ExecuteScalar<int>(
+        "SELECT COUNT(1) FROM subtask_assignees WHERE subtask_id = @subtaskId AND user_id = @userId",
+        new { subtaskId, userId = currentUser.id }) > 0;
+    bool isTaskLeader = leaderId.HasValue && leaderId.Value == currentUser.id;
+    bool isTaskCreator = createdBy.HasValue && createdBy.Value == currentUser.id;
+    bool isAdminOrManager = currentUser.role == "admin" || currentUser.role == "manager";
+
+    if (!isAssignee && !isTaskLeader && !isTaskCreator && !isAdminOrManager)
+    {
+        return Results.Json(new { detail = "Bạn không có quyền xem trao đổi của mục việc này!" }, statusCode: 403);
+    }
+
+    var comments = conn.Query<dynamic>(@"
+        SELECT c.id, c.subtask_id, c.task_id, c.user_id, c.content, c.created_at,
+               u.username, u.full_name, u.role
+        FROM subtask_comments c
+        JOIN users u ON c.user_id = u.id
+        WHERE c.subtask_id = @subtaskId
+        ORDER BY c.created_at ASC, c.id ASC", new { subtaskId }).ToList();
+
+    return Results.Ok(comments);
+});
+
+app.MapPost("/api/subtasks/{subtaskId:long}/comments", (long subtaskId, AddSubtaskCommentRequest req, HttpContext ctx) =>
+{
+    var currentUser = AuthService.GetCurrentUser(ctx);
+    if (currentUser == null) return Results.Unauthorized();
+
+    if (string.IsNullOrWhiteSpace(req.content))
+    {
+        return Results.BadRequest(new { detail = "Nội dung trao đổi không được để trống!" });
+    }
+
+    using var conn = Database.GetConnection();
+    var subtask = conn.QueryFirstOrDefault<dynamic>(@"
+        SELECT s.id, s.task_id, s.title, t.title AS task_title, t.leader_id, t.created_by
+        FROM subtasks s
+        JOIN tasks t ON s.task_id = t.id
+        WHERE s.id = @subtaskId", new { subtaskId });
+
+    if (subtask == null) return Results.NotFound(new { detail = "Mục việc không tồn tại!" });
+
+    long taskId = Convert.ToInt64(subtask.task_id);
+    string subtaskTitle = (string)subtask.title;
+    string taskTitle = (string)subtask.task_title;
+    long? leaderId = subtask.leader_id != null ? Convert.ToInt64(subtask.leader_id) : (long?)null;
+    long? createdBy = subtask.created_by != null ? Convert.ToInt64(subtask.created_by) : (long?)null;
+
+    var assignees = conn.Query<long>(
+        "SELECT user_id FROM subtask_assignees WHERE subtask_id = @subtaskId", new { subtaskId }).ToList();
+    bool isAssignee = assignees.Contains(currentUser.id);
+    bool isTaskLeader = leaderId.HasValue && leaderId.Value == currentUser.id;
+    bool isTaskCreator = createdBy.HasValue && createdBy.Value == currentUser.id;
+    bool isAdminOrManager = currentUser.role == "admin" || currentUser.role == "manager";
+
+    if (!isAssignee && !isTaskLeader && !isTaskCreator && !isAdminOrManager)
+    {
+        return Results.Json(new { detail = "Bạn không có quyền gửi trao đổi trong mục việc này!" }, statusCode: 403);
+    }
+
+    long newId;
+    if (Database.IsPostgres)
+    {
+        newId = conn.ExecuteScalar<long>(@"
+            INSERT INTO subtask_comments (subtask_id, task_id, user_id, content, created_at)
+            VALUES (@subtaskId, @taskId, @userId, @content, CURRENT_TIMESTAMP)
+            RETURNING id",
+            new { subtaskId, taskId, userId = currentUser.id, content = req.content.Trim() });
+    }
+    else
+    {
+        conn.Execute(@"
+            INSERT INTO subtask_comments (subtask_id, task_id, user_id, content, created_at)
+            VALUES (@subtaskId, @taskId, @userId, @content, CURRENT_TIMESTAMP)",
+            new { subtaskId, taskId, userId = currentUser.id, content = req.content.Trim() });
+        newId = conn.ExecuteScalar<long>("SELECT last_insert_rowid()");
+    }
+
+    // Không gửi email khi trao đổi trong mục việc để tránh làm phiền / spam hộp thư người dùng
+
+    var createdComment = conn.QueryFirstOrDefault<dynamic>(@"
+        SELECT c.id, c.subtask_id, c.task_id, c.user_id, c.content, c.created_at,
+               u.username, u.full_name, u.role
+        FROM subtask_comments c
+        JOIN users u ON c.user_id = u.id
+        WHERE c.id = @newId", new { newId });
+
+    return Results.Ok(createdComment);
 });
 
 // ===== CP LEADERBOARD & STATS ENDPOINTS =====
@@ -1628,6 +1823,59 @@ app.MapPut("/api/users/{id:long}", (long id, UpdateUserRequest req, HttpContext 
         new { fn = req.full_name, e = req.email, ph = req.phone ?? "", d = req.department ?? "Bộ phận Vận hành", r = req.role, s = req.status ?? "active", id });
 
     return Results.Ok(new { message = "Cập nhật thông tin nhân sự thành công!" });
+});
+
+app.MapDelete("/api/users/{id:long}", (long id, HttpContext ctx) =>
+{
+    var currentUser = AuthService.GetCurrentUser(ctx);
+    if (currentUser == null || currentUser.role != "admin") 
+        return Results.Json(new { detail = "Chỉ Quản trị viên (Admin) mới có quyền xóa tài khoản nhân sự!" }, statusCode: 403);
+
+    if (id == currentUser.id)
+        return Results.BadRequest(new { detail = "Bạn không thể tự xóa tài khoản của chính mình đang đăng nhập!" });
+
+    using var conn = Database.GetConnection();
+    var user = conn.QueryFirstOrDefault<dynamic>("SELECT id, role, username, full_name FROM users WHERE id = @id", new { id });
+    if (user == null) return Results.NotFound(new { detail = "Không tìm thấy tài khoản nhân sự này!" });
+
+    string uname = (string)(user.username ?? "");
+    if (uname == "admin" || id == 1)
+        return Results.BadRequest(new { detail = "Không thể xóa tài khoản Quản trị viên gốc (admin) của hệ thống!" });
+
+    using var tx = conn.BeginTransaction();
+    try
+    {
+        // 1. Reassign any tasks where this user is leader or creator to current admin to prevent foreign key errors
+        conn.Execute("UPDATE tasks SET leader_id = @adminId WHERE leader_id = @id", new { adminId = currentUser.id, id }, tx);
+        conn.Execute("UPDATE tasks SET created_by = @adminId WHERE created_by = @id", new { adminId = currentUser.id, id }, tx);
+        conn.Execute("UPDATE subtasks SET created_by = @adminId WHERE created_by = @id", new { adminId = currentUser.id, id }, tx);
+
+        // 2. Clean dependent records
+        conn.Execute("UPDATE door_cards SET user_id = NULL WHERE user_id = @id", new { id }, tx);
+        conn.Execute("DELETE FROM subtask_comments WHERE user_id = @id", new { id }, tx);
+        conn.Execute("DELETE FROM subtask_assignees WHERE user_id = @id", new { id }, tx);
+        conn.Execute("UPDATE shift_registrations SET absence_approved_by = NULL WHERE absence_approved_by = @id", new { id }, tx);
+        conn.Execute("DELETE FROM shift_registrations WHERE user_id = @id", new { id }, tx);
+        conn.Execute("DELETE FROM shift_history WHERE user_id = @id", new { id }, tx);
+        conn.Execute("DELETE FROM shift_notes WHERE user_id = @id", new { id }, tx);
+        conn.Execute("DELETE FROM competency_evaluations WHERE user_id = @id", new { id }, tx);
+        conn.Execute("DELETE FROM class_schedules WHERE user_id = @id", new { id }, tx);
+        conn.Execute("DELETE FROM notifications WHERE target_user_id = @id OR sender_id = @id", new { id }, tx);
+        conn.Execute("DELETE FROM cp_transactions WHERE user_id = @id", new { id }, tx);
+        conn.Execute("DELETE FROM feedback_likes WHERE user_id = @id OR feedback_id IN (SELECT id FROM feedbacks WHERE user_id = @id)", new { id }, tx);
+        conn.Execute("DELETE FROM feedbacks WHERE user_id = @id", new { id }, tx);
+
+        // 3. Delete user
+        conn.Execute("DELETE FROM users WHERE id = @id", new { id }, tx);
+        tx.Commit();
+
+        return Results.Ok(new { message = $"Đã xóa vĩnh viễn tài khoản {user.full_name ?? uname} khỏi hệ thống thành công!" });
+    }
+    catch (Exception ex)
+    {
+        tx.Rollback();
+        return Results.Problem(detail: "Lỗi khi xóa tài khoản: " + ex.Message, statusCode: 500);
+    }
 });
 
 
@@ -2805,20 +3053,33 @@ app.MapPost("/api/shifts/cancel-absence-bulk", (BulkCancelAbsenceRequest req, Ht
     }
 });
 
-app.MapGet("/api/shifts/events", (string? work_date, int? shift_id, HttpContext ctx) =>
+app.MapGet("/api/shifts/events", (string? work_date, int? shift_id, string? start_date, string? end_date, HttpContext ctx) =>
 {
     var currentUser = AuthService.GetCurrentUser(ctx);
     if (currentUser == null) return Results.Unauthorized();
 
     using var conn = Database.GetConnection();
     var query = @"
-        SELECT id, shift_id, work_date, title, description, event_type, created_at
+        SELECT id, shift_id, work_date, end_date, duration_type, title, description, event_type, recurring_group_id, repeat_type, repeat_rule, repeat_end_date, created_at
         FROM shift_events
-        WHERE (work_date IS NULL OR @date IS NULL OR work_date = @date)
+        WHERE (
+            -- 1. Nếu không truyền tham số ngày nào -> trả về tất cả
+            (@date IS NULL AND @startDate IS NULL AND @endDate IS NULL)
+            -- 2. Nếu tìm kiếm theo 1 ngày cụ thể (ví dụ: work_date = @date)
+            OR (@date IS NOT NULL AND (
+                (end_date IS NULL AND (work_date IS NULL OR work_date = @date))
+                OR (end_date IS NOT NULL AND work_date <= @date AND @date <= end_date)
+            ))
+            -- 3. Nếu tìm kiếm theo khoảng ngày (ví dụ: xem tuần từ startDate đến endDate)
+            OR (@startDate IS NOT NULL AND @endDate IS NOT NULL AND (
+                (end_date IS NULL AND (work_date IS NULL OR (work_date >= @startDate AND work_date <= @endDate)))
+                OR (end_date IS NOT NULL AND work_date <= @endDate AND end_date >= @startDate)
+            ))
+        )
           AND (@shiftId IS NULL OR shift_id = @shiftId OR shift_id = 0 OR shift_id IS NULL)
-        ORDER BY shift_id ASC, id ASC";
+        ORDER BY work_date ASC, shift_id ASC, id ASC";
 
-    var rows = conn.Query(query, new { date = work_date, shiftId = shift_id });
+    var rows = conn.Query(query, new { date = work_date, shiftId = shift_id, startDate = start_date, endDate = end_date });
     return Results.Ok(rows);
 });
 
@@ -2843,38 +3104,117 @@ app.MapPost("/api/shifts/events", (CreateShiftEventRequest req, HttpContext ctx)
             ? req.shift_ids
             : new List<int> { req.shift_id ?? 0 };
 
-        if (targetShifts.Contains(0))
+        var durationType = (req.duration_type ?? "day").ToLower().Trim();
+        string? startDateStr = req.work_date;
+        string? endDateStr = req.end_date;
+        string? repeatRule = null;
+
+        DateTime sDate;
+        if (string.IsNullOrWhiteSpace(startDateStr) || !DateTime.TryParse(startDateStr, out sDate))
         {
-            conn.Execute(@"
-                INSERT INTO shift_events (shift_id, work_date, title, description, event_type)
-                VALUES (0, @work_date, @title, @description, @event_type);",
-                new {
-                    work_date = req.work_date,
-                    title = req.title.Trim(),
-                    description = req.description?.Trim(),
-                    event_type = req.event_type ?? "general"
-                });
+            sDate = DateTime.Today;
+            startDateStr = sDate.ToString("yyyy-MM-dd");
+        }
+
+        if (durationType == "week")
+        {
+            // Sự kiện tổ chức trong 1 tuần (Thứ Hai đến Chủ Nhật)
+            int diff = ((int)sDate.DayOfWeek - 1 + 7) % 7;
+            DateTime monday = sDate.AddDays(-diff);
+            DateTime sunday = monday.AddDays(6);
+
+            startDateStr = monday.ToString("yyyy-MM-dd");
+            endDateStr = !string.IsNullOrWhiteSpace(req.end_date) && DateTime.TryParse(req.end_date, out var eDate)
+                ? eDate.ToString("yyyy-MM-dd")
+                : sunday.ToString("yyyy-MM-dd");
+            repeatRule = $"Trong 1 tuần ({monday:dd/MM} - {sunday:dd/MM/yyyy})";
+        }
+        else if (durationType == "month")
+        {
+            // Sự kiện tổ chức cả tháng (Từ ngày 1 đến ngày cuối tháng)
+            DateTime firstDay = new DateTime(sDate.Year, sDate.Month, 1);
+            DateTime lastDay = firstDay.AddMonths(1).AddDays(-1);
+
+            startDateStr = firstDay.ToString("yyyy-MM-dd");
+            endDateStr = !string.IsNullOrWhiteSpace(req.end_date) && DateTime.TryParse(req.end_date, out var eDate)
+                ? eDate.ToString("yyyy-MM-dd")
+                : lastDay.ToString("yyyy-MM-dd");
+            repeatRule = $"Cả tháng ({firstDay:MM/yyyy})";
+        }
+        else if (durationType == "custom" && !string.IsNullOrWhiteSpace(endDateStr))
+        {
+            repeatRule = $"Từ {startDateStr} đến {endDateStr}";
         }
         else
         {
-            foreach (var sid in targetShifts)
+            durationType = "day";
+            endDateStr = null;
+            repeatRule = $"1 ngày ({sDate:dd/MM/yyyy})";
+        }
+
+        using var tx = conn.BeginTransaction();
+        try
+        {
+            if (targetShifts.Contains(0))
             {
                 conn.Execute(@"
-                    INSERT INTO shift_events (shift_id, work_date, title, description, event_type)
-                    VALUES (@sid, @work_date, @title, @description, @event_type);",
+                    INSERT INTO shift_events (shift_id, work_date, end_date, duration_type, title, description, event_type, repeat_rule)
+                    VALUES (0, @work_date, @end_date, @duration_type, @title, @description, @event_type, @repeat_rule);",
                     new {
-                        sid,
-                        work_date = req.work_date,
+                        work_date = startDateStr,
+                        end_date = endDateStr,
+                        duration_type = durationType,
                         title = req.title.Trim(),
                         description = req.description?.Trim(),
-                        event_type = req.event_type ?? "general"
-                    });
+                        event_type = req.event_type ?? "general",
+                        repeat_rule = repeatRule
+                    }, tx);
             }
+            else
+            {
+                foreach (var sid in targetShifts)
+                {
+                    conn.Execute(@"
+                        INSERT INTO shift_events (shift_id, work_date, end_date, duration_type, title, description, event_type, repeat_rule)
+                        VALUES (@sid, @work_date, @end_date, @duration_type, @title, @description, @event_type, @repeat_rule);",
+                        new {
+                            sid,
+                            work_date = startDateStr,
+                            end_date = endDateStr,
+                            duration_type = durationType,
+                            title = req.title.Trim(),
+                            description = req.description?.Trim(),
+                            event_type = req.event_type ?? "general",
+                            repeat_rule = repeatRule
+                        }, tx);
+                }
+            }
+            tx.Commit();
         }
+        catch
+        {
+            tx.Rollback();
+            throw;
+        }
+
+        string msg;
+        if (durationType == "week")
+            msg = $"Đã tạo sự kiện tổ chức trong 1 tuần ({startDateStr} đến {endDateStr}) thành công!";
+        else if (durationType == "month")
+            msg = $"Đã tạo sự kiện tổ chức cả tháng ({startDateStr} đến {endDateStr}) thành công!";
+        else if (durationType == "custom")
+            msg = $"Đã tạo sự kiện tổ chức từ {startDateStr} đến {endDateStr} thành công!";
+        else if (targetShifts.Contains(0))
+            msg = "Thêm sự kiện cả ngày thành công!";
+        else
+            msg = targetShifts.Count == 1 ? $"Thêm sự kiện cho Ca {targetShifts[0]} thành công!" : $"Thêm sự kiện cho {targetShifts.Count} ca thành công!";
 
         return Results.Ok(new { 
             success = true, 
-            message = targetShifts.Contains(0) ? "Thêm sự kiện cả ngày thành công!" : "Thêm sự kiện cho ca làm việc thành công!" 
+            message = msg,
+            duration_type = durationType,
+            work_date = startDateStr,
+            end_date = endDateStr
         });
     }
     catch (Exception ex)
@@ -2884,7 +3224,7 @@ app.MapPost("/api/shifts/events", (CreateShiftEventRequest req, HttpContext ctx)
     }
 });
 
-app.MapDelete("/api/shifts/events/{id:long}", (long id, HttpContext ctx) =>
+app.MapDelete("/api/shifts/events/{id:long}", (long id, bool? delete_series, HttpContext ctx) =>
 {
     var currentUser = AuthService.GetCurrentUser(ctx);
     if (currentUser == null) return Results.Unauthorized();
@@ -2894,6 +3234,17 @@ app.MapDelete("/api/shifts/events/{id:long}", (long id, HttpContext ctx) =>
     }
 
     using var conn = Database.GetConnection();
+    if (delete_series == true)
+    {
+        var ev = conn.QueryFirstOrDefault<dynamic>("SELECT recurring_group_id FROM shift_events WHERE id = @id", new { id });
+        string? groupId = ev?.recurring_group_id;
+        if (!string.IsNullOrEmpty(groupId))
+        {
+            var count = conn.Execute("DELETE FROM shift_events WHERE recurring_group_id = @groupId", new { groupId });
+            return Results.Ok(new { success = true, message = $"Đã xóa toàn bộ chuỗi ({count} sự kiện) định kỳ thành công!" });
+        }
+    }
+
     conn.Execute("DELETE FROM shift_events WHERE id = @id", new { id });
     return Results.Ok(new { success = true, message = "Xóa sự kiện thành công!" });
 });
@@ -5590,6 +5941,50 @@ app.MapDelete("/api/door/logs", (HttpContext ctx) =>
     using var conn = Database.GetConnection();
     conn.Execute("DELETE FROM door_access_logs");
     return Results.Ok(new { success = true, message = "Đã xóa toàn bộ nhật ký mở khóa cửa!" });
+});
+
+app.MapGet("/api/system/network-info", () =>
+{
+    var localIp = "192.168.1.161";
+    try
+    {
+        using var socket = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.InterNetwork, System.Net.Sockets.SocketType.Dgram, 0);
+        socket.Connect("8.8.8.8", 65530);
+        var endPoint = socket.LocalEndPoint as System.Net.IPEndPoint;
+        if (endPoint != null)
+        {
+            localIp = endPoint.Address.ToString();
+        }
+    }
+    catch
+    {
+        try
+        {
+            var host = System.Net.Dns.GetHostEntry(System.Net.Dns.GetHostName());
+            foreach (var ip in host.AddressList)
+            {
+                if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork && !System.Net.IPAddress.IsLoopback(ip))
+                {
+                    localIp = ip.ToString();
+                    break;
+                }
+            }
+        }
+        catch { }
+    }
+
+    using var conn = Database.GetConnection();
+    var publicUrl = conn.QueryFirstOrDefault<string>("SELECT value FROM system_settings WHERE key = 'app_url'") ?? "https://calendar.aihoc.ai.vn";
+
+    return Results.Ok(new
+    {
+        local_ip = localIp,
+        backend_port = 8000,
+        frontend_port = 5173,
+        public_url = !string.IsNullOrWhiteSpace(publicUrl) ? publicUrl.TrimEnd('/') : "https://calendar.aihoc.ai.vn",
+        lan_url_dev = $"http://{localIp}:5173",
+        lan_url_prod = $"http://{localIp}:8000"
+    });
 });
 
 if (hasFrontend)
