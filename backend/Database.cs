@@ -484,6 +484,14 @@ public static class Database
                 CREATE INDEX IF NOT EXISTS idx_cp_transactions_user ON cp_transactions (user_id);
                 CREATE INDEX IF NOT EXISTS idx_cp_transactions_subtask ON cp_transactions (subtask_id);
                 ");
+
+                if (IsPostgres)
+                {
+                    conn.Execute(@"
+                        ALTER TABLE cp_transactions DROP CONSTRAINT IF EXISTS cp_transactions_user_id_subtask_id_key;
+                        ALTER TABLE cp_transactions ALTER COLUMN subtask_id DROP NOT NULL;
+                    ");
+                }
             }
             catch { }
 

@@ -1088,8 +1088,8 @@ app.MapPost("/api/subtasks/{id:long}/review", (long id, ReviewSubtaskRequest req
     // TRƯỜNG HỢP 1: Phạt trừ điểm CP do không hoàn thành / vi phạm
     if (req.is_penalty)
     {
-        if ((string)subtask.status != "REVIEW")
-            return Results.BadRequest(new { detail = "Chỉ có thể đánh giá không đạt / phạt trừ điểm khi mục việc đã được nộp duyệt (REVIEW)!" });
+        if ((string)subtask.status != "REVIEW" && (string)subtask.status != "PROCESSING")
+            return Results.BadRequest(new { detail = "Chỉ có thể đánh giá không đạt / phạt trừ điểm khi mục việc đang thực hiện hoặc chờ duyệt!" });
 
         if (string.IsNullOrWhiteSpace(req.comment))
             return Results.BadRequest(new { detail = "Vui lòng nhập lý do đánh giá không đạt / phạt trừ điểm!" });
@@ -1151,8 +1151,19 @@ app.MapPost("/api/subtasks/{id:long}/review", (long id, ReviewSubtaskRequest req
     // TRƯỜNG HỢP 2: Duyệt ĐẠT & Hoàn thành (cộng điểm CP)
     if (req.approve)
     {
-        if ((string)subtask.status != "REVIEW")
-            return Results.BadRequest(new { detail = $"Chỉ có thể nghiệm thu đạt khi mục việc đang ở trạng thái Chờ duyệt (REVIEW). Hiện tại: {subtask.status}" });
+        if ((string)subtask.status == "REJECTED")
+            return Results.BadRequest(new { detail = "Mục việc đang bị từ chối tiếp nhận, vui lòng giao lại trước khi nghiệm thu!" });
+
+        // Nếu đã FINISHED rồi, cập nhật lại nhận xét nếu có và trả về thành công (idempotent, tránh lỗi khi bấm nhanh / double-click)
+        if ((string)subtask.status == "FINISHED")
+        {
+            if (!string.IsNullOrWhiteSpace(req.comment))
+            {
+                conn.Execute("UPDATE subtasks SET review_comment = @comment, updated_at = CURRENT_TIMESTAMP WHERE id = @id",
+                    new { id, comment = req.comment.Trim() });
+            }
+            return Results.Ok(new { message = "Mục việc đã được duyệt ĐẠT và hoàn thành thành công!", task_finished = false });
+        }
 
         double qMultiplier = req.quality_multiplier > 0 ? req.quality_multiplier : 1.0;
         conn.Execute(@"
@@ -1233,15 +1244,17 @@ app.MapPost("/api/subtasks/{id:long}/review", (long id, ReviewSubtaskRequest req
 
         return Results.Ok(new { message = msg, task_finished = allResolved });
     }
-    // TRƯỜNG HỢP 3: Yêu cầu sửa lại (từ REVIEW) HOẶC Cho làm lại (từ FAILED)
+    // TRƯỜNG HỢP 3: Yêu cầu sửa lại (từ REVIEW) HOẶC Cho làm lại (từ FAILED hoặc FINISHED)
     else
     {
         bool wasFailed = (string)subtask.status == "FAILED";
+        bool wasFinished = (string)subtask.status == "FINISHED";
         long taskId = Convert.ToInt64(subtask.task_id);
 
         conn.Execute(@"
             UPDATE subtasks SET 
                 status = 'PROCESSING', 
+                finished_at = NULL,
                 review_comment = @comment, 
                 updated_at = CURRENT_TIMESTAMP
             WHERE id = @id",
@@ -1250,6 +1263,12 @@ app.MapPost("/api/subtasks/{id:long}/review", (long id, ReviewSubtaskRequest req
                 id,
                 comment = wasFailed ? null : req.comment?.Trim()
             });
+
+        // Nếu mở lại từ FINISHED, thu hồi điểm thưởng CP dương (cp_earned > 0) cho đến khi nghiệm thu Đạt lại
+        if (wasFinished)
+        {
+            conn.Execute("DELETE FROM cp_transactions WHERE subtask_id = @id AND cp_earned > 0", new { id });
+        }
 
         // Nếu nhiệm vụ cha đã FINISHED, đưa về IN_PROGRESS vì có việc cần làm lại
         conn.Execute("UPDATE tasks SET status = 'IN_PROGRESS', finished_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = @taskId", new { taskId });
@@ -1267,10 +1286,12 @@ app.MapPost("/api/subtasks/{id:long}/review", (long id, ReviewSubtaskRequest req
                     {
                         uId,
                         senderId = currentUser.id,
-                        title = wasFailed ? "Được cho làm lại mục việc" : "Yêu cầu làm lại mục việc",
+                        title = wasFailed ? "Được cho làm lại mục việc" : (wasFinished ? "Mục việc được mở lại để làm tiếp" : "Yêu cầu làm lại mục việc"),
                         msg = wasFailed 
                             ? $"Trưởng nhóm đã cho phép bạn làm lại mục việc \"{subtask.title}\" (điểm phạt trừ vẫn bảo lưu). Vui lòng tiếp tục thực hiện và nộp duyệt khi hoàn tất."
-                            : $"Mục việc \"{subtask.title}\" được yêu cầu hoàn thiện lại. Nhận xét: {req.comment?.Trim()}",
+                            : (wasFinished
+                                ? $"Trưởng nhóm đã mở lại mục việc \"{subtask.title}\" để tiếp tục hoàn thiện. Nhận xét: {req.comment?.Trim()}"
+                                : $"Mục việc \"{subtask.title}\" được yêu cầu hoàn thiện lại. Nhận xét: {req.comment?.Trim()}"),
                         taskId
                     });
             }
@@ -1279,7 +1300,9 @@ app.MapPost("/api/subtasks/{id:long}/review", (long id, ReviewSubtaskRequest req
         return Results.Ok(new { 
             message = wasFailed 
                 ? "Đã cho làm lại mục việc. Mục việc đã chuyển về trạng thái Đang làm và điểm trừ vẫn được bảo lưu!" 
-                : "Đã chuyển mục việc về trạng thái Đang làm để thành viên tiếp tục hoàn thiện!" 
+                : (wasFinished
+                    ? "Đã mở lại mục việc về trạng thái Đang làm để tiếp tục hoàn thiện!"
+                    : "Đã chuyển mục việc về trạng thái Đang làm để thành viên tiếp tục hoàn thiện!")
         });
     }
 });
