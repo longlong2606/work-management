@@ -105,9 +105,8 @@ export function RosterDetailModal({ shift, dateStr, members = [], events = [], o
             >
               <Users size={18} color="#2563eb" />
               {(() => {
-                const absent = safeMembers.filter(m => m.attendance_status === 'absent').length;
-                const present = Math.max(0, safeMembers.length - absent);
-                return `DANH SÁCH THÀNH VIÊN TRỰC (${present}/${safeMembers.length} NGƯỜI CÓ MẶT${absent > 0 ? ` • ${absent} VẮNG` : ""})`;
+                const present = safeMembers.filter(m => m.attendance_status === 'present').length;
+                return `DANH SÁCH THÀNH VIÊN TRỰC (${present}/${safeMembers.length} ĐÃ BÁO CÓ MẶT)`;
               })()}
             </h4>
 
@@ -127,7 +126,12 @@ export function RosterDetailModal({ shift, dateStr, members = [], events = [], o
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 {safeMembers.map((m, idx) => {
+                  const isPresent = m.attendance_status === "present";
                   const isAbsent = m.attendance_status === "absent";
+                  const cardBg = isPresent ? "#f0fdf4" : isAbsent ? "#fef2f2" : "#f8fafc";
+                  const cardBorder = isPresent ? "1px solid #bbf7d0" : isAbsent ? "1px solid #fecaca" : "1px solid #e2e8f0";
+                  const avatarBg = isPresent ? "#10b981" : isAbsent ? "#ef4444" : "#94a3b8";
+
                   return (
                     <div
                       key={m.id || idx}
@@ -137,8 +141,8 @@ export function RosterDetailModal({ shift, dateStr, members = [], events = [], o
                         alignItems: "center",
                         padding: "12px 16px",
                         borderRadius: 12,
-                        background: isAbsent ? "#fef2f2" : "#f0fdf4",
-                        border: isAbsent ? "1px solid #fecaca" : "1px solid #bbf7d0"
+                        background: cardBg,
+                        border: cardBorder
                       }}
                     >
                       <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
@@ -147,7 +151,7 @@ export function RosterDetailModal({ shift, dateStr, members = [], events = [], o
                             width: 38,
                             height: 38,
                             borderRadius: "50%",
-                            background: isAbsent ? "#ef4444" : "#10b981",
+                            background: avatarBg,
                             color: "#ffffff",
                             display: "flex",
                             alignItems: "center",
@@ -171,22 +175,7 @@ export function RosterDetailModal({ shift, dateStr, members = [], events = [], o
                       </div>
 
                       <div>
-                        {isAbsent ? (
-                          <div style={{ textAlign: "right" }}>
-                            <span
-                              style={{
-                                background: "#fee2e2",
-                                color: "#b91c1c",
-                                padding: "4px 10px",
-                                borderRadius: 20,
-                                fontSize: 12,
-                                fontWeight: 700
-                              }}
-                            >
-                              Vắng mặt
-                            </span>
-                          </div>
-                        ) : (
+                        {isPresent ? (
                           <span
                             style={{
                               background: "#dcfce7",
@@ -200,7 +189,43 @@ export function RosterDetailModal({ shift, dateStr, members = [], events = [], o
                               gap: 4
                             }}
                           >
-                            <CheckCircle2 size={14} /> Có mặt
+                            <CheckCircle2 size={14} /> Đã có mặt
+                          </span>
+                        ) : isAbsent ? (
+                          <div style={{ textAlign: "right" }}>
+                            <span
+                              style={{
+                                background: "#fee2e2",
+                                color: "#b91c1c",
+                                padding: "4px 10px",
+                                borderRadius: 20,
+                                fontSize: 12,
+                                fontWeight: 700
+                              }}
+                            >
+                              Vắng mặt
+                            </span>
+                            {m.absence_reason && (
+                              <div style={{ fontSize: 12, color: "#ef4444", marginTop: 4, fontWeight: 600 }}>
+                                Lý do: {m.absence_reason}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <span
+                            style={{
+                              background: "#f1f5f9",
+                              color: "#64748b",
+                              padding: "4px 10px",
+                              borderRadius: 20,
+                              fontSize: 12,
+                              fontWeight: 700,
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 4
+                            }}
+                          >
+                            ⚪ Chưa điểm danh
                           </span>
                         )}
                       </div>

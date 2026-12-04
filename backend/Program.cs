@@ -1527,7 +1527,7 @@ app.MapGet("/api/tv/today", (string? date) =>
 
     var regQuery = @"
         SELECT sr.id, sr.user_id, sr.shift_id, sr.work_date, sr.status, sr.note,
-               COALESCE(sr.attendance_status, 'present') as attendance_status,
+               COALESCE(sr.attendance_status, 'not_checked_in') as attendance_status,
                sr.actual_hours, sr.time_note,
                sr.absence_reason,
                u.full_name, u.username, u.email, u.phone,
@@ -2289,7 +2289,7 @@ int SyncClassScheduleKpiDeductions(System.Data.Common.DbConnection conn, long? t
             {
                 conn.Execute(@"
                     UPDATE shift_registrations
-                    SET attendance_status = 'present',
+                    SET attendance_status = 'not_checked_in',
                         absence_reason = NULL,
                         time_note = NULL,
                         actual_hours = NULL,
@@ -2350,7 +2350,7 @@ void EnsureWeeklySchedule(System.Data.Common.DbConnection conn, string startDate
                     {
                         conn.Execute(@"
                             INSERT INTO shift_registrations (user_id, shift_id, work_date, status, note, attendance_status)
-                            VALUES (@uid, @sid, @wdate, 'registered', 'Lịch trực định kỳ', 'present')
+                            VALUES (@uid, @sid, @wdate, 'registered', 'Lịch trực định kỳ', 'not_checked_in')
                             ON CONFLICT (user_id, shift_id, work_date) DO NOTHING",
                             new { uid, sid, wdate = targetWorkDate },
                             transaction: tx
@@ -2378,7 +2378,7 @@ app.MapGet("/api/shifts/schedule", (string start_date, string end_date, HttpCont
     var query = @"
         SELECT sr.id, sr.user_id, sr.shift_id, sr.work_date, sr.status, sr.note,
                sr.target_shift_id, sr.target_work_date, sr.request_reason,
-               COALESCE(sr.attendance_status, 'present') as attendance_status,
+               COALESCE(sr.attendance_status, 'not_checked_in') as attendance_status,
                sr.actual_hours, sr.time_note,
                sr.absence_reason, sr.absence_reported_at, sr.absence_approved_by, sr.absence_approved_at,
                u.full_name, u.username, u.email, u.phone,
@@ -2420,7 +2420,7 @@ app.MapGet("/api/shifts/roster", (int shift_id, string work_date, HttpContext ct
             u.role,
             u.department,
             sr.id as registration_id,
-            COALESCE(sr.attendance_status, 'present') as attendance_status,
+            COALESCE(sr.attendance_status, 'not_checked_in') as attendance_status,
             sr.actual_hours,
             sr.time_note,
             sr.absence_reason,
@@ -3299,13 +3299,25 @@ app.MapPost("/api/shifts/attendance/toggle", (ToggleAttendanceRequest req, HttpC
         return Results.Json(new { detail = "Chỉ Quản trị viên (Admin) hoặc Trưởng nhóm (Leader) mới có quyền đánh dấu hoặc duyệt vắng ca trực!" }, statusCode: 403);
     }
 
+    if (!canManage && req.user_id != currentUser.id)
+    {
+        return Results.Json(new { detail = "Bạn chỉ có thể điểm danh hoặc báo có mặt cho chính mình!" }, statusCode: 403);
+    }
+
     using var conn = Database.GetConnection();
     var reg = conn.QueryFirstOrDefault(
         "SELECT id, attendance_status FROM shift_registrations WHERE user_id = @uid AND shift_id = @sid AND work_date = @wdate",
         new { uid = req.user_id, sid = req.shift_id, wdate = req.work_date }
     );
 
-    var newStatus = req.attendance_status == "absent" ? "absent" : "present";
+    var requestedStatus = (req.attendance_status ?? "").Trim().ToLower();
+    var newStatus = requestedStatus switch
+    {
+        "absent" => "absent",
+        "not_checked_in" or "unconfirmed" => "not_checked_in",
+        _ => "present"
+    };
+
     if (reg == null)
     {
         conn.Execute(@"
@@ -3316,18 +3328,53 @@ app.MapPost("/api/shifts/attendance/toggle", (ToggleAttendanceRequest req, HttpC
                 sid = req.shift_id, 
                 wdate = req.work_date, 
                 status = newStatus, 
-                note = $"Xác nhận điểm danh: {newStatus}" 
+                note = newStatus == "present" ? "Đã báo có mặt" : $"Cập nhật điểm danh: {newStatus}" 
             });
     }
     else
     {
-        conn.Execute("UPDATE shift_registrations SET attendance_status = @status WHERE id = @id", new { status = newStatus, id = (long)reg.id });
+        if (newStatus == "present")
+        {
+            conn.Execute(@"
+                UPDATE shift_registrations 
+                SET attendance_status = 'present',
+                    absence_reason = NULL,
+                    absence_approved_by = NULL,
+                    absence_approved_at = NULL,
+                    note = 'Đã báo có mặt'
+                WHERE id = @id", new { id = (long)reg.id });
+        }
+        else if (newStatus == "not_checked_in")
+        {
+            conn.Execute(@"
+                UPDATE shift_registrations 
+                SET attendance_status = 'not_checked_in',
+                    absence_reason = NULL,
+                    absence_approved_by = NULL,
+                    absence_approved_at = NULL,
+                    actual_hours = NULL,
+                    time_note = NULL,
+                    note = 'Chưa điểm danh có mặt'
+                WHERE id = @id", new { id = (long)reg.id });
+        }
+        else
+        {
+            conn.Execute("UPDATE shift_registrations SET attendance_status = @status WHERE id = @id", new { status = newStatus, id = (long)reg.id });
+        }
     }
+
+    string msg = newStatus switch
+    {
+        "present" => "Đã báo có mặt thành công!",
+        "not_checked_in" => "Đã hủy có mặt (chuyển về trạng thái chưa điểm danh)!",
+        "absent" => "Đã đánh dấu vắng mặt ca này!",
+        _ => "Đã cập nhật trạng thái điểm danh!"
+    };
 
     return Results.Ok(new { 
         success = true, 
         attendance_status = newStatus, 
-        message = newStatus == "absent" ? "Đã đánh dấu vắng mặt / thiếu ca!" : "Đã xác nhận có mặt thành công!" 
+        message = msg 
     });
 });
 
@@ -3368,7 +3415,7 @@ app.MapGet("/api/shifts/pending-requests", (HttpContext ctx) =>
     var sql = @"
         SELECT sr.id, sr.user_id, sr.shift_id, sr.work_date, sr.status, sr.note,
                sr.target_shift_id, sr.target_work_date, sr.request_reason, sr.created_at,
-               COALESCE(sr.attendance_status, 'present') as attendance_status, sr.absence_reason, sr.absence_reported_at,
+               COALESCE(sr.attendance_status, 'not_checked_in') as attendance_status, sr.absence_reason, sr.absence_reported_at,
                (sr.work_date < @today) as is_expired,
                u.full_name, u.username, u.email, u.phone, u.department,
                st.name as shift_name, st.start_time, st.end_time, st.label as shift_label,

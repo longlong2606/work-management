@@ -146,7 +146,7 @@ public static class Database
                 target_shift_id INTEGER,
                 target_work_date TEXT,
                 request_reason TEXT,
-                attendance_status TEXT DEFAULT 'present',
+                attendance_status TEXT DEFAULT 'not_checked_in',
                 absence_reason TEXT,
                 absence_reported_at TIMESTAMP,
                 absence_approved_by INTEGER,
@@ -406,7 +406,7 @@ public static class Database
             EnsureColumn(conn, "shift_registrations", "target_shift_id", "INTEGER");
             EnsureColumn(conn, "shift_registrations", "target_work_date", "TEXT");
             EnsureColumn(conn, "shift_registrations", "request_reason", "TEXT");
-            EnsureColumn(conn, "shift_registrations", "attendance_status", "TEXT DEFAULT 'present'");
+            EnsureColumn(conn, "shift_registrations", "attendance_status", "TEXT DEFAULT 'not_checked_in'");
             EnsureColumn(conn, "shift_registrations", "absence_reason", "TEXT");
             EnsureColumn(conn, "shift_registrations", "absence_reported_at", "TIMESTAMP");
             EnsureColumn(conn, "shift_registrations", "absence_approved_by", "INTEGER");

@@ -372,6 +372,28 @@ export const api = {
       body: JSON.stringify(data),
     }),
 
+  checkInShift: ({ userId, shiftId, workDate }) =>
+    request('/shifts/attendance/toggle', {
+      method: 'POST',
+      body: JSON.stringify({
+        user_id: userId,
+        shift_id: shiftId,
+        work_date: workDate,
+        attendance_status: 'present',
+      }),
+    }),
+
+  cancelCheckIn: ({ userId, shiftId, workDate }) =>
+    request('/shifts/attendance/toggle', {
+      method: 'POST',
+      body: JSON.stringify({
+        user_id: userId,
+        shift_id: shiftId,
+        work_date: workDate,
+        attendance_status: 'not_checked_in',
+      }),
+    }),
+
   updateAttendance: (registrationId, attendanceStatus) =>
     request(`/shifts/registrations/${registrationId}/attendance`, {
       method: "PUT",
