@@ -372,9 +372,37 @@ public static class Database
                 color TEXT DEFAULT '#3b82f6',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
+
+            CREATE TABLE IF NOT EXISTS door_access_logs (
+                id {pk},
+                key_used TEXT,
+                macid TEXT,
+                device_timestamp TEXT,
+                status TEXT NOT NULL,
+                action TEXT DEFAULT 'unlock',
+                message TEXT,
+                ip_address TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE TABLE IF NOT EXISTS door_cards (
+                id {pk},
+                card_uid TEXT UNIQUE NOT NULL,
+                card_holder TEXT,
+                user_id INTEGER,
+                is_active INTEGER DEFAULT 1,
+                note TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
             ");
 
             // Backward compatibility and robust schema evolution for both PostgreSQL and SQLite
+            EnsureColumn(conn, "door_access_logs", "card_uid", "TEXT");
+            EnsureColumn(conn, "door_access_logs", "card_holder", "TEXT");
+            EnsureColumn(conn, "door_cards", "card_type", "TEXT DEFAULT 'staff'"); // [ESP-LOCK] staff | guard | guest
+            // [ESP-LOCK] khóa gửi bù nhiều lịch sử: kiểm tra trùng (card_uid, device_timestamp) không phải quét cả bảng
+            conn.Execute("CREATE INDEX IF NOT EXISTS idx_door_logs_uid_ts ON door_access_logs (card_uid, device_timestamp)");
             EnsureColumn(conn, "shift_registrations", "target_shift_id", "INTEGER");
             EnsureColumn(conn, "shift_registrations", "target_work_date", "TEXT");
             EnsureColumn(conn, "shift_registrations", "request_reason", "TEXT");
@@ -668,7 +696,7 @@ public static class Database
                     'users', 'tasks', 'subtasks', 'cp_transactions', 
                     'shift_registrations', 'shift_history', 'shift_notes', 
                     'class_schedules', 'feedbacks', 'notifications', 
-                    'email_logs', 'shift_events', 'departments'
+                    'email_logs', 'shift_events', 'departments', 'door_access_logs', 'door_cards'
                 ])
                 LOOP
                     IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = tbl) THEN

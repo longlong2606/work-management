@@ -504,4 +504,49 @@ export const api = {
   // Contribution Points (CP) System
   getCpLeaderboard: () => request(`/cp/leaderboard?_t=${Date.now()}`),
   getUserCpHistory: (userId) => request(`/cp/history/${userId}?_t=${Date.now()}`),
+
+  // Smart Door Lock & RFID Cards (Khóa cửa & Thẻ từ thông minh IoT)
+  getDoorSettings: () => request("/door/settings"),
+  updateDoorSettings: (data) =>
+    request("/door/settings", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  // [ESP-LOCK] số = lấy N lượt mới nhất; object = {limit, offset, from, to, q, uids[]} lọc theo ngày / người
+  getDoorLogs: (opts = 100) => {
+    const o = typeof opts === "number" ? { limit: opts } : opts;
+    const qs = new URLSearchParams();
+    Object.entries(o).forEach(([k, v]) => {
+      if (v === undefined || v === null || v === "" || (Array.isArray(v) && !v.length)) return;
+      qs.set(k, Array.isArray(v) ? v.join(",") : String(v));
+    });
+    return request(`/door/logs?${qs}`);
+  },
+  clearDoorLogs: () =>
+    request("/door/logs", {
+      method: "DELETE",
+    }),
+  getDoorCards: (search = "") =>
+    request(`/cards${search ? `?search=${encodeURIComponent(search)}` : ""}`),
+  addDoorCard: (data) =>
+    request("/cards", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  deleteDoorCard: (cardUid) =>
+    request(`/cards/${encodeURIComponent(cardUid)}`, {
+      method: "DELETE",
+    }),
+  toggleDoorCard: (cardUid) =>
+    request(`/cards/${encodeURIComponent(cardUid)}/toggle`, {
+      method: "POST",
+    }),
+  // [ESP-LOCK] Phiên quản lý thẻ (giữ nút trong cửa 3 giây)
+  getDoorSession: () => request(`/door/session?_t=${Date.now()}`),
+  doorSessionAction: (id, op) =>
+    request(`/door/session/${encodeURIComponent(id)}/${op}`, {
+      method: "POST",
+    }),
+  testDoorAccess: (key, macid, timestamp, card_uid = "") =>
+    request(`/?key=${encodeURIComponent(key)}&macid=${encodeURIComponent(macid)}&timestamp=${encodeURIComponent(timestamp)}${card_uid ? `&card_uid=${encodeURIComponent(card_uid)}` : ""}`),
 };

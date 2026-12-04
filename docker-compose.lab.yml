@@ -1,0 +1,68 @@
+# Phương án 1: 1 Server + 1 Database duy nhất đặt tại Lab + Cloudflare Named Tunnel.
+# - Khóa cửa ESP8266 gọi qua LAN: http://<IP_MAY_LAB>:8000/api/ (chữ ký HMAC, mất Internet vẫn chạy)
+# - Người dùng từ bên ngoài truy cập HTTPS qua Cloudflare Tunnel (cấu hình target về http://web:8000)
+# - Mọi dữ liệu (users, tasks, shifts, door_cards, door_access_logs) nằm chung 1 PostgreSQL duy nhất.
+#
+# Chạy chỉ nội bộ Lab + khóa cửa:
+#   docker compose -f docker-compose.lab.yml up -d --build
+# Chạy kèm Cloudflare Tunnel (sau khi điền CLOUDFLARE_TUNNEL_TOKEN vào .env):
+#   docker compose -f docker-compose.lab.yml --profile tunnel up -d --build
+
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: workshift-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-work_management}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres_secret_2026}
+    volumes:
+      - workshift_pg:/var/lib/postgresql/data
+    # Bỏ comment 2 dòng dưới nếu cần kết nối DataGrip trực tiếp từ máy host (chỉ mở loopback localhost)
+    # ports:
+    #   - "127.0.0.1:${DB_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-work_management}"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+    networks:
+      - lab-net
+
+  web:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: workshift-lab
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      - DB_TYPE=postgres
+      - CONNECTION_STRING=Host=db;Port=5432;Database=${POSTGRES_DB:-work_management};Username=${POSTGRES_USER:-postgres};Password=${POSTGRES_PASSWORD:-postgres_secret_2026}
+      - ASPNETCORE_URLS=http://+:8000
+      - ASPNETCORE_ENVIRONMENT=Production
+    ports:
+      - "${API_PORT:-8000}:8000"
+    networks:
+      - lab-net
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: workshift-tunnel
+    restart: unless-stopped
+    profiles: ["tunnel"]
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN}
+    depends_on:
+      - web
+    networks:
+      - lab-net
+
+volumes:
+  workshift_pg: {}
+
+networks:
+  lab-net:
+    driver: bridge

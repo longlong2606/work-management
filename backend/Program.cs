@@ -29,6 +29,7 @@ builder.Services.AddSwaggerGen();
 var app = builder.Build();
 
 app.UseCors("AllowAll");
+DoorSecurity.UseDeviceResponseSigning(app);   // [BẢO MẬT] ký trả lời cho khóa
 
 // Enable Swagger UI
 app.UseSwagger();
@@ -1631,8 +1632,10 @@ app.MapPost("/api/auth/forgot-password", (ForgotPasswordRequest req) =>
     });
 });
 
-app.MapPost("/api/auth/login", (LoginRequest req) =>
+app.MapPost("/api/auth/login", (LoginRequest req, HttpContext ctx) =>
 {
+    var ip = DoorSecurity.ClientIp(ctx);   // [BẢO MẬT] chặn đăng nhập sai theo IP
+    if (DoorSecurity.LoginBlocked(ip)) return Results.Json(new { detail = "Sai mật khẩu quá nhiều lần, thử lại sau 15 phút." }, statusCode: 429);
     using var conn = Database.GetConnection();
     var user = conn.QueryFirstOrDefault<UserDto>(@"
         SELECT u.id, u.username, u.full_name, u.email, u.phone, u.role, u.department, u.status,
@@ -1652,8 +1655,10 @@ app.MapPost("/api/auth/login", (LoginRequest req) =>
 
     if (user == null || userEntity == null || !Database.VerifyPassword(req.password, userEntity.password_hash))
     {
+        DoorSecurity.LoginFailed(ip);   // [BẢO MẬT]
         return Results.BadRequest(new { detail = "Tên đăng nhập hoặc mật khẩu không chính xác" });
     }
+    DoorSecurity.LoginSucceeded(ip);   // [BẢO MẬT]
 
     user.can_manage_staff = (user.role == "admin");
 
@@ -1838,6 +1843,7 @@ app.MapDelete("/api/users/{id:long}", (long id, HttpContext ctx) =>
         conn.Execute("UPDATE subtasks SET created_by = @adminId WHERE created_by = @id", new { adminId = currentUser.id, id }, tx);
 
         // 2. Clean dependent records
+        conn.Execute("UPDATE door_cards SET user_id = NULL WHERE user_id = @id", new { id }, tx);
         conn.Execute("DELETE FROM subtask_comments WHERE user_id = @id", new { id }, tx);
         conn.Execute("DELETE FROM subtask_assignees WHERE user_id = @id", new { id }, tx);
         conn.Execute("UPDATE shift_registrations SET absence_approved_by = NULL WHERE absence_approved_by = @id", new { id }, tx);
@@ -4967,6 +4973,963 @@ app.MapPost("/api/emails/test-send", (TestEmailRequest req, HttpContext ctx) =>
         return Results.BadRequest(new { detail = error ?? "Không thể gửi email qua SMTP." });
 
     return Results.Ok(new { success = true, message = $"Đã gửi email thật thành công đến {req.recipient_email}!" });
+});
+
+// =========================================================================
+// API KHÓA CỬA THÔNG MINH (SMART DOOR LOCK IOT API)
+// Định dạng: /api/?key=...&macid=...&timestamp=...
+// Key mặc định: "09vjh9KZDp5t" (có thể tùy chỉnh động qua system_settings)
+// =========================================================================
+
+async Task<IResult> ProcessDoorLock(HttpContext ctx)
+{
+    string? key = ctx.Request.Query["key"].FirstOrDefault() 
+               ?? ctx.Request.Query["k"].FirstOrDefault();
+    string? macid = ctx.Request.Query["macid"].FirstOrDefault() 
+                 ?? ctx.Request.Query["mac"].FirstOrDefault() 
+                 ?? ctx.Request.Query["mac_id"].FirstOrDefault() 
+                 ?? ctx.Request.Query["device_id"].FirstOrDefault();
+    string? timestamp = ctx.Request.Query["timestamp"].FirstOrDefault() 
+                     ?? ctx.Request.Query["ts"].FirstOrDefault() 
+                     ?? ctx.Request.Query["time"].FirstOrDefault();
+    string? format = ctx.Request.Query["format"].FirstOrDefault();
+    string? card_uid = ctx.Request.Query["card_uid"].FirstOrDefault()
+                    ?? ctx.Request.Query["card"].FirstOrDefault()
+                    ?? ctx.Request.Query["rfid"].FirstOrDefault()
+                    ?? ctx.Request.Query["uid"].FirstOrDefault();
+
+    // Hỗ trợ cả trường hợp gửi POST JSON từ thiết bị hoặc webhook
+    if (ctx.Request.Method == "POST" && ctx.Request.HasJsonContentType())
+    {
+        try
+        {
+            var body = await ctx.Request.ReadFromJsonAsync<DoorLockPayload>();
+            if (body != null)
+            {
+                key ??= body.key;
+                macid ??= body.macid ?? body.mac;
+                timestamp ??= body.timestamp;
+                format ??= body.format;
+                card_uid ??= body.card_uid ?? body.card ?? body.rfid;
+            }
+        }
+        catch { }
+    }
+
+    string? actionParam = ctx.Request.Query["action"].FirstOrDefault() 
+                       ?? ctx.Request.Query["act"].FirstOrDefault();
+
+    if (string.Equals(actionParam, "add", StringComparison.OrdinalIgnoreCase) 
+     || string.Equals(actionParam, "add_card", StringComparison.OrdinalIgnoreCase))
+    {
+        return await HandleAddCard(ctx);
+    }
+
+    if (string.Equals(actionParam, "delete", StringComparison.OrdinalIgnoreCase) 
+     || string.Equals(actionParam, "delete_card", StringComparison.OrdinalIgnoreCase)
+     || string.Equals(actionParam, "del", StringComparison.OrdinalIgnoreCase)
+     || string.Equals(actionParam, "remove", StringComparison.OrdinalIgnoreCase))
+    {
+        return await HandleDeleteCard(ctx, null);
+    }
+
+    // [ESP-LOCK] Danh sách mã thẻ cho khóa + phiên quản lý thẻ
+    if (string.Equals(actionParam, "list", StringComparison.OrdinalIgnoreCase))
+        return HandleEspCardList(ctx, key);
+    if (string.Equals(actionParam, "session_request", StringComparison.OrdinalIgnoreCase))
+        return HandleEspSessionRequest(ctx, key, macid);
+    if (string.Equals(actionParam, "session_status", StringComparison.OrdinalIgnoreCase))
+        return HandleEspSessionStatus(ctx, key);
+    if (string.Equals(actionParam, "session_scan", StringComparison.OrdinalIgnoreCase))
+        return HandleEspSessionScan(ctx, key, card_uid);
+
+    var localNow = DateTime.UtcNow.AddHours(7).ToString("yyyy-MM-dd HH:mm:ss");
+    var serverTime = localNow;
+    var clientIp = ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+
+    // 1. Trường hợp không truyền bất kỳ tham số nào (Hướng dẫn sử dụng API)
+    if (string.IsNullOrEmpty(key) && string.IsNullOrEmpty(macid) && string.IsNullOrEmpty(timestamp) && string.IsNullOrEmpty(card_uid))
+    {
+        return Results.Ok(new
+        {
+            api = "Door Lock & RFID Cards IoT API - WorkShiftPro",
+            status = "online",
+            description = "API điều khiển, quẹt thẻ RFID và quản lý thẻ khóa cửa thông minh (IoT Door Lock)",
+            usage = "GET /api/?key=09vjh9KZDp5t&macid=<MAC_ADDRESS>&timestamp=<TIMESTAMP>&card_uid=<CARD_UID>",
+            endpoints = new
+            {
+                unlock_or_scan_card = "GET /api/?key=09vjh9KZDp5t&macid=...&timestamp=...&card_uid=...",
+                add_card = "POST /api/cards (hoặc GET /api/cards/add?key=...&card_uid=...&card_holder=...)",
+                delete_card = "DELETE /api/cards/{card_uid} (hoặc GET /api/cards/delete?key=...&card_uid=...)",
+                list_cards = "GET /api/cards?key=09vjh9KZDp5t",
+                toggle_card = "POST /api/cards/toggle (hoặc GET /api/cards/toggle?key=...&card_uid=...)"
+            },
+            server_time = serverTime
+        });
+    }
+
+    // 2. Thời gian mở relay (xác thực thiết bị nằm ở DoorSecurity.VerifyDevice)
+    int relaySeconds = 5;
+    try
+    {
+        using var conn = Database.GetConnection();
+        var durSetting = conn.QueryFirstOrDefault<string>("SELECT value FROM system_settings WHERE key = 'door_relay_duration'");
+        if (int.TryParse(durSetting, out var d) && d > 0) relaySeconds = d;
+    }
+    catch { }
+
+    bool isKeyValid = DoorSecurity.VerifyDevice(ctx) != null;   // [BẢO MẬT] chữ ký HMAC
+
+    // 3. Kiểm tra thẻ RFID nếu có truyền card_uid
+    bool isGranted = false;
+    string action = "none";
+    string statusMessage = "";
+    string? cardHolder = null;
+    DoorCardDto? cardInfo = null;
+
+    // [ESP-LOCK] card_uid=EXIT: mở từ bên trong bằng nút thoát hiểm (không biết là ai)
+    if (string.Equals(card_uid?.Trim(), "EXIT", StringComparison.OrdinalIgnoreCase))
+    {
+        card_uid = "EXIT";
+        isGranted = isKeyValid;
+        action = isKeyValid ? "exit" : "none";
+        cardHolder = "Nút thoát hiểm";
+        statusMessage = isKeyValid ? "Mở cửa từ bên trong (nút thoát hiểm)" : "Mã bảo mật khóa (key) không đúng hoặc không hợp lệ";
+    }
+    else if (!string.IsNullOrWhiteSpace(card_uid))
+    {
+        card_uid = card_uid.Trim().ToUpper();
+        try
+        {
+            using var conn = Database.GetConnection();
+            cardInfo = conn.QueryFirstOrDefault<DoorCardDto>(
+                "SELECT id, card_uid, card_holder, user_id, is_active, note, card_type, created_at, updated_at FROM door_cards WHERE UPPER(card_uid) = @uid",
+                new { uid = card_uid });
+            // [ESP-LOCK] thẻ Bảo vệ/Khách: lịch sử ghi "Tên (Bảo vệ)" để nhìn là biết không phải Nhân sự
+            var typeLabel = DoorCardTypeLabel(cardInfo?.card_type);
+            if (cardInfo != null && typeLabel != null) cardInfo.card_holder = $"{cardInfo.card_holder} ({typeLabel})";
+        }
+        catch { }
+
+        if (!isKeyValid)
+        {
+            isGranted = false;
+            statusMessage = "Mã bảo mật khóa (key) không đúng hoặc không hợp lệ";
+        }
+        else if (cardInfo == null)
+        {
+            isGranted = false;
+            statusMessage = $"Thẻ chưa được đăng ký trong hệ thống (UID: {card_uid})";
+        }
+        else if (cardInfo.is_active == 0)
+        {
+            isGranted = false;
+            cardHolder = cardInfo.card_holder;
+            statusMessage = $"Thẻ đang bị khóa/vô hiệu hóa (UID: {card_uid} - {cardInfo.card_holder ?? "Chưa đặt tên"})";
+        }
+        else
+        {
+            isGranted = true;
+            action = "unlock";
+            cardHolder = cardInfo.card_holder;
+            statusMessage = $"Quẹt thẻ thành công: {cardInfo.card_holder ?? cardInfo.card_uid} (UID: {card_uid}). Cho phép mở cửa!";
+        }
+
+        // [ESP-LOCK] Khóa tự quyết mở cửa và có thể gửi muộn: danh sách web lúc nhận có thể đã khác lúc quẹt.
+        // Khóa gửi kèm result=granted|denied thì ghi đúng điều khóa đã làm.
+        var lockResult = ctx.Request.Query["result"].FirstOrDefault();
+        if (isKeyValid && (lockResult == "granted" || lockResult == "denied"))
+        {
+            isGranted = lockResult == "granted";
+            action = isGranted ? "unlock" : "none";
+            cardHolder = cardInfo?.card_holder;
+            statusMessage = isGranted
+                ? $"Khóa đã mở cửa cho thẻ {cardInfo?.card_holder ?? card_uid} (UID: {card_uid})"
+                : $"Khóa đã từ chối thẻ {cardInfo?.card_holder ?? card_uid} (UID: {card_uid})";
+        }
+    }
+    else
+    {
+        // Nếu không quẹt thẻ mà chỉ gửi lệnh xác thực khóa qua Key
+        if (isKeyValid)
+        {
+            isGranted = true;
+            action = "unlock";
+            statusMessage = "Xác thực khóa thành công. Lệnh mở khóa cửa: UNLOCK";
+        }
+        else
+        {
+            isGranted = false;
+            statusMessage = "Mã khóa không đúng (Invalid key). Từ chối mở cửa.";
+        }
+    }
+
+    // [ESP-LOCK] Giờ ghi nhật ký = giờ quẹt thật do khóa gửi (unix giây UTC), nếu hợp lệ.
+    // Khóa gửi muộn (ngủ, mất mạng) nên không dùng giờ server. Giờ lạ (trước 2024 / tương lai > 5 phút) → dùng giờ server.
+    long nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    if (long.TryParse(timestamp, out var devTs) && devTs > 1704067200 && devTs < nowUnix + 300)
+        localNow = DateTimeOffset.FromUnixTimeSeconds(devTs).UtcDateTime.AddHours(7).ToString("yyyy-MM-dd HH:mm:ss");
+
+    // Ghi nhật ký lịch sử mở cửa vào database (dùng giờ Việt Nam UTC+7)
+    try
+    {
+        using var conn = Database.GetConnection();
+        // [ESP-LOCK] PostgreSQL cần kiểu DateTime: lấy đúng localNow (giờ quẹt thật khóa gửi), không lấy giờ server
+        object caVal = Database.IsPostgres
+            ? DateTime.SpecifyKind(DateTime.ParseExact(localNow, "yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture), DateTimeKind.Unspecified)
+            : localNow;
+        // [ESP-LOCK] Khóa gửi lại khi chưa nhận 2xx → bỏ trùng theo (card_uid, timestamp)
+        bool duplicate = !string.IsNullOrEmpty(timestamp) && conn.ExecuteScalar<long>(
+            "SELECT COUNT(*) FROM door_access_logs WHERE card_uid = @c AND device_timestamp = @t",
+            new { c = card_uid ?? "", t = timestamp }) > 0;
+        if (!duplicate)
+        conn.Execute(@"
+            INSERT INTO door_access_logs (key_used, macid, card_uid, card_holder, device_timestamp, status, action, message, ip_address, created_at)
+            VALUES (@k, @m, @cuid, @cholder, @t, @s, @a, @msg, @ip, @ca)",
+            new
+            {
+                k = key ?? "",
+                m = macid ?? "N/A",
+                cuid = card_uid ?? "",
+                cholder = cardHolder ?? "",
+                t = timestamp ?? "",
+                s = isGranted ? "granted" : "denied",
+                a = action,
+                msg = statusMessage,
+                ip = clientIp,
+                ca = caVal
+            });
+    }
+    catch { }
+
+    // Hỗ trợ định dạng plain text cho các vi điều khiển ESP8266/Arduino đọc giá trị thô
+    if (string.Equals(format, "text", StringComparison.OrdinalIgnoreCase) || string.Equals(format, "raw", StringComparison.OrdinalIgnoreCase))
+    {
+        return Results.Text(isGranted ? "UNLOCK" : "DENIED");
+    }
+
+    if (isGranted)
+    {
+        return Results.Ok(new
+        {
+            success = true,
+            status = "unlock",
+            access = "granted",
+            message = statusMessage,
+            card_uid = card_uid,
+            card_holder = cardHolder,
+            macid = macid ?? "N/A",
+            timestamp = timestamp ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(),
+            relay = 1,
+            duration_seconds = relaySeconds,
+            server_time = serverTime
+        });
+    }
+    else
+    {
+        return Results.Ok(new
+        {
+            success = false,
+            status = "denied",
+            access = "denied",
+            message = statusMessage,
+            card_uid = card_uid,
+            card_holder = cardHolder,
+            key_provided = key ?? "",
+            macid = macid ?? "N/A",
+            timestamp = timestamp ?? "",
+            server_time = serverTime
+        });
+    }
+}
+
+async Task HandleDoorLockRequest(HttpContext ctx)
+{
+    var result = await ProcessDoorLock(ctx);
+    await result.ExecuteAsync(ctx);
+}
+
+// Helper kiểm tra quyền quản lý thẻ (Key đúng HOẶC Admin/Leader)
+bool IsDoorManagerAuthorized(HttpContext ctx, string? providedKey)
+{
+    if (DoorSecurity.VerifyDevice(ctx) != null)   // [BẢO MẬT] thiết bị khóa
+        return true;
+
+    // [BẢO MẬT] không còn nhận mã khóa qua header X-Door-Key / Bearer; chỉ thiết bị (ký HMAC) hoặc admin đăng nhập
+    try
+    {
+        var u = AuthService.GetCurrentUser(ctx);
+        if (u != null && u.role == "admin") return true;
+    }
+    catch { }
+
+    return false;
+}
+
+// [ESP-LOCK] nhãn loại thẻ không thuộc Nhân sự; null = Nhân sự
+string? DoorCardTypeLabel(string? cardType) => cardType switch { "guard" => "Bảo vệ", "guest" => "Khách", _ => null };
+
+// 1. Thêm hoặc Cập nhật Thẻ
+async Task<IResult> HandleAddCard(HttpContext ctx)
+{
+    string? key = ctx.Request.Query["key"].FirstOrDefault() ?? ctx.Request.Query["k"].FirstOrDefault();
+    string? card_uid = ctx.Request.Query["card_uid"].FirstOrDefault() ?? ctx.Request.Query["uid"].FirstOrDefault();
+    string? card_holder = ctx.Request.Query["card_holder"].FirstOrDefault() ?? ctx.Request.Query["name"].FirstOrDefault();
+    string? note = ctx.Request.Query["note"].FirstOrDefault();
+    long? user_id = null;
+    if (long.TryParse(ctx.Request.Query["user_id"].FirstOrDefault(), out var uidVal)) user_id = uidVal;
+    int? is_active = 1;
+    if (int.TryParse(ctx.Request.Query["is_active"].FirstOrDefault(), out var actVal)) is_active = actVal;
+    bool replaceOld = ctx.Request.Query["replace"].FirstOrDefault() is "1" or "true"; // [ESP-LOCK] thay thẻ cũ của người này
+    string? card_type = ctx.Request.Query["card_type"].FirstOrDefault(); // [ESP-LOCK] staff | guard | guest
+
+    if (ctx.Request.HasJsonContentType())
+    {
+        try
+        {
+            var body = await ctx.Request.ReadFromJsonAsync<CreateDoorCardRequest>();
+            if (body != null)
+            {
+                key ??= body.key;
+                card_uid ??= body.card_uid;
+                card_holder ??= body.card_holder;
+                note ??= body.note;
+                user_id ??= body.user_id;
+                is_active = body.is_active ?? is_active;
+                replaceOld = replaceOld || body.replace == true; // [ESP-LOCK]
+                card_type ??= body.card_type;
+            }
+        }
+        catch { }
+    }
+
+    if (!IsDoorManagerAuthorized(ctx, key))
+    {
+        return Results.Json(new
+        {
+            success = false,
+            message = "Lỗi xác thực: Sai mã bảo mật 'key' hoặc bạn chưa đăng nhập tài khoản quản lý"
+        }, statusCode: 401);
+    }
+
+    if (string.IsNullOrWhiteSpace(card_uid))
+    {
+        return Results.Json(new
+        {
+            success = false,
+            message = "Thiếu thông tin bắt buộc: 'card_uid' (mã thẻ RFID không được để trống)"
+        }, statusCode: 400);
+    }
+
+    // [ESP-LOCK] Loại thẻ: staff (Nhân sự, mặc định) | guard (Bảo vệ) | guest (Khách). Không gửi = giữ loại cũ.
+    card_type = string.IsNullOrWhiteSpace(card_type) ? null : card_type.Trim().ToLower();
+    if (card_type != null && card_type is not ("staff" or "guard" or "guest"))
+        return Results.Json(new { success = false, message = "card_type chỉ nhận staff, guard hoặc guest." }, statusCode: 400);
+    bool external = card_type is "guard" or "guest";   // không có trong Nhân sự
+    if (external)
+    {
+        if (string.IsNullOrWhiteSpace(card_holder))
+            return Results.Json(new { success = false, message = "Thẻ Bảo vệ/Khách cần nhập tên người dùng thẻ." }, statusCode: 400);
+        card_holder = card_holder.Trim();
+        user_id = null;
+    }
+    else if (user_id.HasValue) card_type = "staff";
+
+    card_uid = card_uid.Trim().ToUpper();
+    var nowDt = DateTime.SpecifyKind(DateTime.UtcNow.AddHours(7), DateTimeKind.Unspecified);
+    object nowVal = Database.IsPostgres ? nowDt : nowDt.ToString("yyyy-MM-dd HH:mm:ss");
+
+    using var conn = Database.GetConnection();
+    var existing = conn.QueryFirstOrDefault<DoorCardDto>(
+        "SELECT id, card_uid, card_holder, user_id, is_active, note, card_type, created_at, updated_at FROM door_cards WHERE UPPER(card_uid) = @uid",
+        new { uid = card_uid });
+
+    // [ESP-LOCK] Gắn thẻ với Nhân sự: người phải có trong bảng users, 1 người 1 thẻ.
+    // Người đã có thẻ khác: cần replace=1 (web hỏi "Thay thẻ cũ?") thì xóa thẻ cũ rồi gắn thẻ này.
+    if (external) { }
+    else if (user_id.HasValue)
+    {
+        var fullName = conn.QueryFirstOrDefault<string>(
+            "SELECT COALESCE(NULLIF(full_name, ''), username) FROM users WHERE id = @id", new { id = user_id.Value });
+        if (fullName == null)
+            return Results.Json(new { success = false, message = "Người này không có trong Nhân sự." }, statusCode: 400);
+
+        var other = conn.QueryFirstOrDefault<DoorCardDto>(
+            "SELECT id, card_uid, card_holder, user_id, is_active, note, card_type, created_at, updated_at FROM door_cards WHERE user_id = @u AND UPPER(card_uid) <> @uid",
+            new { u = user_id.Value, uid = card_uid });
+        if (other != null)
+        {
+            if (!replaceOld)
+                return Results.Json(new
+                {
+                    success = false,
+                    code = "user_has_card",
+                    existing_card = other.card_uid,
+                    message = $"{fullName} đã có thẻ {other.card_uid}. Mỗi người chỉ được 1 thẻ."
+                }, statusCode: 409);
+            conn.Execute("DELETE FROM door_cards WHERE id = @id", new { id = other.id });
+        }
+        card_holder = fullName;
+    }
+    else if (existing?.user_id != null || (card_type == null && existing?.card_type is "guard" or "guest"))
+    {
+        card_holder = null; // thẻ đã gắn người / Bảo vệ / Khách: khóa gửi tên tạm thì giữ nguyên tên
+    }
+
+    if (existing != null)
+    {
+        conn.Execute(@"
+            UPDATE door_cards
+            SET card_holder = @holder,
+                user_id = @uidVal,
+                is_active = @active,
+                note = @note,
+                card_type = @ctype,
+                updated_at = @now
+            WHERE id = @id",
+            new
+            {
+                holder = card_holder ?? existing.card_holder,
+                uidVal = external ? null : user_id ?? existing.user_id,   // [ESP-LOCK] đổi sang Bảo vệ/Khách thì bỏ gắn Nhân sự
+                active = is_active ?? existing.is_active,
+                note = note ?? existing.note,
+                ctype = card_type ?? existing.card_type ?? "staff",
+                now = nowVal,
+                id = existing.id
+            });
+
+        TouchDoorCards(); // [ESP-LOCK]
+        var updated = conn.QueryFirstOrDefault<DoorCardDto>("SELECT * FROM door_cards WHERE id = @id", new { id = existing.id });
+        return Results.Ok(new
+        {
+            success = true,
+            action = "updated",
+            message = $"Thẻ '{card_uid}' đã tồn tại trong hệ thống. Đã cập nhật lại thông tin chủ thẻ ({card_holder ?? existing.card_holder}).",
+            card = updated
+        });
+    }
+    else
+    {
+        conn.Execute(@"
+            INSERT INTO door_cards (card_uid, card_holder, user_id, is_active, note, card_type, created_at, updated_at)
+            VALUES (@card_uid, @holder, @uidVal, @active, @note, @ctype, @now, @now)",
+            new
+            {
+                card_uid = card_uid,
+                holder = card_holder ?? "",
+                uidVal = user_id,
+                active = is_active ?? 1,
+                note = note ?? "",
+                ctype = card_type ?? "staff",
+                now = nowVal
+            });
+
+        TouchDoorCards(); // [ESP-LOCK]
+        var created = conn.QueryFirstOrDefault<DoorCardDto>("SELECT * FROM door_cards WHERE UPPER(card_uid) = @uid", new { uid = card_uid });
+        return Results.Json(new
+        {
+            success = true,
+            action = "created",
+            message = $"Đã thêm thẻ mới '{card_uid}' ({card_holder ?? "Chưa đặt tên"}) vào hệ thống thành công.",
+            card = created
+        }, statusCode: 201);
+    }
+}
+
+// 2. Xóa Thẻ
+async Task<IResult> HandleDeleteCard(HttpContext ctx, string? routeUid = null)
+{
+    string? key = ctx.Request.Query["key"].FirstOrDefault() ?? ctx.Request.Query["k"].FirstOrDefault();
+    string? card_uid = routeUid 
+                    ?? ctx.Request.Query["card_uid"].FirstOrDefault() 
+                    ?? ctx.Request.Query["uid"].FirstOrDefault();
+    long? id = null;
+    if (long.TryParse(ctx.Request.Query["id"].FirstOrDefault(), out var idVal)) id = idVal;
+
+    if (ctx.Request.HasJsonContentType())
+    {
+        try
+        {
+            var body = await ctx.Request.ReadFromJsonAsync<DeleteDoorCardRequest>();
+            if (body != null)
+            {
+                key ??= body.key;
+                card_uid ??= body.card_uid;
+                id ??= body.id;
+            }
+        }
+        catch { }
+    }
+
+    if (!IsDoorManagerAuthorized(ctx, key))
+    {
+        return Results.Json(new
+        {
+            success = false,
+            message = "Lỗi xác thực: Sai mã bảo mật 'key' hoặc bạn chưa đăng nhập tài khoản quản lý"
+        }, statusCode: 401);
+    }
+
+    if (string.IsNullOrWhiteSpace(card_uid) && !id.HasValue)
+    {
+        return Results.Json(new
+        {
+            success = false,
+            message = "Thiếu thông tin: cần cung cấp 'card_uid' hoặc 'id' của thẻ cần xóa"
+        }, statusCode: 400);
+    }
+
+    using var conn = Database.GetConnection();
+    DoorCardDto? target = null;
+    if (id.HasValue)
+    {
+        target = conn.QueryFirstOrDefault<DoorCardDto>("SELECT * FROM door_cards WHERE id = @id", new { id = id.Value });
+    }
+    else if (!string.IsNullOrWhiteSpace(card_uid))
+    {
+        target = conn.QueryFirstOrDefault<DoorCardDto>("SELECT * FROM door_cards WHERE UPPER(card_uid) = @uid", new { uid = card_uid.Trim().ToUpper() });
+    }
+
+    if (target == null)
+    {
+        return Results.Json(new
+        {
+            success = false,
+            message = $"Không tìm thấy thẻ '{card_uid ?? id?.ToString()}' trong hệ thống"
+        }, statusCode: 404);
+    }
+
+    conn.Execute("DELETE FROM door_cards WHERE id = @id", new { id = target.id });
+    TouchDoorCards(); // [ESP-LOCK]
+
+    return Results.Ok(new
+    {
+        success = true,
+        message = $"Đã xóa thẻ '{target.card_uid}' ({target.card_holder ?? "Không tên"}) thành công khỏi hệ thống.",
+        deleted_card = target
+    });
+}
+
+// 3. Danh Sách Thẻ
+async Task<IResult> HandleListCards(HttpContext ctx)
+{
+    string? key = ctx.Request.Query["key"].FirstOrDefault() ?? ctx.Request.Query["k"].FirstOrDefault();
+    if (!IsDoorManagerAuthorized(ctx, key))
+    {
+        return Results.Json(new { success = false, message = "Chưa được cấp quyền (Sai key hoặc chưa đăng nhập)" }, statusCode: 401);
+    }
+
+    string? search = ctx.Request.Query["search"].FirstOrDefault();
+    int? isActive = null;
+    if (int.TryParse(ctx.Request.Query["is_active"].FirstOrDefault(), out var act)) isActive = act;
+
+    using var conn = Database.GetConnection();
+    // [ESP-LOCK] tên thẻ lấy theo Nhân sự khi thẻ đã gắn người
+    var sql = "SELECT c.id, c.card_uid, COALESCE(NULLIF(u.full_name, ''), c.card_holder) AS card_holder, c.user_id, c.is_active, c.note, c.card_type, c.created_at, c.updated_at FROM door_cards c LEFT JOIN users u ON u.id = c.user_id WHERE 1=1";
+    var prms = new DynamicParameters();
+
+    if (!string.IsNullOrWhiteSpace(search))
+    {
+        sql += " AND (UPPER(c.card_uid) LIKE @s OR LOWER(COALESCE(u.full_name, c.card_holder)) LIKE @s OR LOWER(c.note) LIKE @s)";
+        prms.Add("s", $"%{search.Trim().ToLower()}%");
+    }
+    if (isActive.HasValue)
+    {
+        sql += " AND c.is_active = @act";
+        prms.Add("act", isActive.Value);
+    }
+    sql += " ORDER BY c.id DESC";
+
+    var cards = conn.Query<DoorCardDto>(sql, prms).ToList();
+    return Results.Ok(new
+    {
+        success = true,
+        total = cards.Count,
+        cards
+    });
+}
+
+// 4. Bật / Tắt trạng thái Thẻ (Khóa hoặc Mở khóa)
+async Task<IResult> HandleToggleCard(HttpContext ctx, string? routeUid = null)
+{
+    string? key = ctx.Request.Query["key"].FirstOrDefault() ?? ctx.Request.Query["k"].FirstOrDefault();
+    string? card_uid = routeUid 
+                    ?? ctx.Request.Query["card_uid"].FirstOrDefault() 
+                    ?? ctx.Request.Query["uid"].FirstOrDefault();
+    long? id = null;
+    if (long.TryParse(ctx.Request.Query["id"].FirstOrDefault(), out var idVal)) id = idVal;
+
+    if (ctx.Request.HasJsonContentType())
+    {
+        try
+        {
+            var body = await ctx.Request.ReadFromJsonAsync<DeleteDoorCardRequest>();
+            if (body != null)
+            {
+                key ??= body.key;
+                card_uid ??= body.card_uid;
+                id ??= body.id;
+            }
+        }
+        catch { }
+    }
+
+    if (!IsDoorManagerAuthorized(ctx, key))
+    {
+        return Results.Json(new { success = false, message = "Chưa được cấp quyền (Sai key hoặc chưa đăng nhập)" }, statusCode: 401);
+    }
+
+    if (string.IsNullOrWhiteSpace(card_uid) && !id.HasValue)
+    {
+        return Results.Json(new { success = false, message = "Thiếu thông tin: cần cung cấp card_uid hoặc id" }, statusCode: 400);
+    }
+
+    using var conn = Database.GetConnection();
+    DoorCardDto? target = null;
+    if (id.HasValue) target = conn.QueryFirstOrDefault<DoorCardDto>("SELECT * FROM door_cards WHERE id = @id", new { id = id.Value });
+    else if (!string.IsNullOrWhiteSpace(card_uid)) target = conn.QueryFirstOrDefault<DoorCardDto>("SELECT * FROM door_cards WHERE UPPER(card_uid) = @uid", new { uid = card_uid.Trim().ToUpper() });
+
+    if (target == null)
+    {
+        return Results.Json(new { success = false, message = "Không tìm thấy thẻ trong hệ thống" }, statusCode: 404);
+    }
+
+    int newStatus = target.is_active == 1 ? 0 : 1;
+    var nowDt = DateTime.SpecifyKind(DateTime.UtcNow.AddHours(7), DateTimeKind.Unspecified);
+    object nowVal = Database.IsPostgres ? nowDt : nowDt.ToString("yyyy-MM-dd HH:mm:ss");
+    conn.Execute("UPDATE door_cards SET is_active = @act, updated_at = @now WHERE id = @id",
+        new { act = newStatus, now = nowVal, id = target.id });
+    TouchDoorCards(); // [ESP-LOCK]
+
+    target.is_active = newStatus;
+    target.updated_at = nowDt.ToString("yyyy-MM-dd HH:mm:ss");
+
+    return Results.Ok(new
+    {
+        success = true,
+        message = newStatus == 1 ? $"Đã kích hoạt/mở khóa thẻ '{target.card_uid}' thành công" : $"Đã tạm khóa thẻ '{target.card_uid}'",
+        card = target
+    });
+}
+
+// =========================================================================
+// [ESP-LOCK] API cho khóa cửa ESP8266: danh sách thẻ + phiên quản lý thẻ
+// =========================================================================
+
+// Mốc thay đổi danh sách thẻ (unix giây). Khóa so mốc này để biết có cần cập nhật bộ nhớ không.
+void TouchDoorCards()
+{
+    try
+    {
+        using var conn = Database.GetConnection();
+        conn.Execute("INSERT INTO system_settings (key, value) VALUES ('door_cards_updated', @v) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            new { v = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString() });
+    }
+    catch { }
+}
+
+long GetDoorCardsUpdated()
+{
+    try
+    {
+        using var conn = Database.GetConnection();
+        var v = conn.QueryFirstOrDefault<string>("SELECT value FROM system_settings WHERE key = 'door_cards_updated'");
+        if (long.TryParse(v, out var ts)) return ts;
+    }
+    catch { }
+    TouchDoorCards(); // chưa có mốc → tạo mốc ngay
+    return DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+}
+
+IResult EspUnauthorized() =>
+    Results.Json(new { success = false, message = "Sai key" }, statusCode: 401);
+
+// GET /api/?key=...&action=list → {"updated":1795003400,"cards":["290205B3",...]}
+// Chỉ trả thẻ đang hoạt động (is_active=1), mã chữ hoa liền (bỏ khoảng trắng, '-', ':').
+IResult HandleEspCardList(HttpContext ctx, string? key)
+{
+    if (!IsDoorManagerAuthorized(ctx, key)) return EspUnauthorized();
+    using var conn = Database.GetConnection();
+    var cards = conn.Query<string>("SELECT card_uid FROM door_cards WHERE is_active = 1 ORDER BY id")
+        .Select(u => new string((u ?? "").Where(char.IsLetterOrDigit).ToArray()).ToUpper())
+        .Where(u => u.Length > 0)
+        .Distinct()
+        .ToList();
+    return Results.Ok(new { updated = GetDoorCardsUpdated(), cards });
+}
+
+// GET /api/?key=...&action=session_request&macid=... → {"session":"a1b2c3","status":"pending"}
+IResult HandleEspSessionRequest(HttpContext ctx, string? key, string? macid)
+{
+    if (!IsDoorManagerAuthorized(ctx, key)) return EspUnauthorized();
+    var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    var mac = string.IsNullOrWhiteSpace(macid) ? "N/A" : macid.Trim();
+    DoorSession s;
+    lock (DoorSessionStore.Sync)
+    {
+        DoorSessionStore.Cleanup(now);
+        // Mỗi khóa chỉ 1 phiên đang mở: phiên cũ (nếu còn) chuyển expired
+        foreach (var old in DoorSessionStore.Sessions.Values.Where(x => x.macid == mac && (x.status == "pending" || x.status == "approved")))
+            old.status = "expired";
+        s = new DoorSession
+        {
+            id = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(3)).ToLower(),
+            macid = mac,
+            status = "pending",
+            created_at = now,
+            last_seen = now
+        };
+        DoorSessionStore.Sessions[s.id] = s;
+    }
+    return Results.Ok(new { session = s.id, status = s.status });
+}
+
+// GET /api/?key=...&action=session_status&session=a1b2c3 → {"status":"approved"}
+IResult HandleEspSessionStatus(HttpContext ctx, string? key)
+{
+    if (!IsDoorManagerAuthorized(ctx, key)) return EspUnauthorized();
+    var sid = (ctx.Request.Query["session"].FirstOrDefault() ?? "").Trim().ToLower();
+    var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    lock (DoorSessionStore.Sync)
+    {
+        if (!DoorSessionStore.Sessions.TryGetValue(sid, out var s))
+            return Results.Json(new { status = "expired", message = "Không có phiên này" }, statusCode: 404);
+        DoorSessionStore.Expire(s, now);
+        if (s.status == "pending" || s.status == "approved") s.last_seen = now;
+        return Results.Ok(new { status = s.status });
+    }
+}
+
+// GET /api/?key=...&action=session_scan&session=a1b2c3&card_uid=290205B3
+// Khóa đang ở chế độ quản lý (approved), có thẻ chạm vào: lưu vào phiên để trang web hiện ra.
+IResult HandleEspSessionScan(HttpContext ctx, string? key, string? card_uid)
+{
+    if (!IsDoorManagerAuthorized(ctx, key)) return EspUnauthorized();
+    var sid = (ctx.Request.Query["session"].FirstOrDefault() ?? "").Trim().ToLower();
+    var uid = new string((card_uid ?? "").Where(char.IsLetterOrDigit).ToArray()).ToUpper();
+    if (uid.Length == 0) return Results.Json(new { success = false, message = "Thiếu card_uid" }, statusCode: 400);
+    var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    lock (DoorSessionStore.Sync)
+    {
+        if (!DoorSessionStore.Sessions.TryGetValue(sid, out var s))
+            return Results.Json(new { status = "expired", message = "Không có phiên này" }, statusCode: 404);
+        DoorSessionStore.Expire(s, now);
+        if (s.status != "approved")
+            return Results.Json(new { status = s.status, message = "Phiên chưa được Đồng ý" }, statusCode: 409);
+        s.last_seen = now;
+        s.scans.Insert(0, new DoorScan { card_uid = uid, at = now });
+        if (s.scans.Count > 20) s.scans.RemoveRange(20, s.scans.Count - 20);
+        return Results.Ok(new { status = s.status });
+    }
+}
+
+// --- Phía web (admin đăng nhập) ---
+object DoorSessionView(DoorSession s, long now)
+{
+    long left = s.status == "pending" ? DoorSessionStore.PENDING_TIMEOUT - (now - s.created_at)
+              : s.status == "approved" ? DoorSessionStore.APPROVED_TIMEOUT - (now - (s.approved_at ?? s.created_at))
+              : 0;
+    return new
+    {
+        s.id, s.macid, s.status, s.created_at, s.approved_at, s.last_seen, s.decided_by,
+        seconds_left = Math.Max(0, left),
+        lock_online = now - s.last_seen <= 10   // khóa vừa hỏi trong 10 giây
+    };
+}
+
+// GET /api/door/session → phiên đang mở (pending/approved) mới nhất, hoặc null. Web hỏi mỗi 2–3 giây để hiện thông báo.
+app.MapGet("/api/door/session", (HttpContext ctx) =>
+{
+    var u = AuthService.GetCurrentUser(ctx);
+    if (u == null || u.role != "admin") return Results.StatusCode(403);   // [BẢO MẬT] chỉ admin
+    var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    object? view = null;
+    List<DoorScan> scans = new();
+    lock (DoorSessionStore.Sync)
+    {
+        foreach (var x in DoorSessionStore.Sessions.Values) DoorSessionStore.Expire(x, now);
+        var s = DoorSessionStore.Sessions.Values
+            .Where(x => x.status == "pending" || x.status == "approved")
+            .OrderByDescending(x => x.created_at)
+            .FirstOrDefault();
+        if (s != null) { view = DoorSessionView(s, now); scans = s.scans.ToList(); }
+    }
+    // [ESP-LOCK] Thẻ vừa chạm: kèm thông tin thẻ trên web (null = chưa có thẻ này)
+    var cardsByUid = new Dictionary<string, DoorCardDto>();
+    if (scans.Count > 0)
+    {
+        using var conn = Database.GetConnection();
+        foreach (var c in conn.Query<DoorCardDto>("SELECT c.id, c.card_uid, COALESCE(NULLIF(u.full_name, ''), c.card_holder) AS card_holder, c.user_id, c.is_active, c.note, c.card_type, c.created_at, c.updated_at FROM door_cards c LEFT JOIN users u ON u.id = c.user_id"))
+            cardsByUid[new string((c.card_uid ?? "").Where(char.IsLetterOrDigit).ToArray()).ToUpper()] = c;
+    }
+    var scanViews = scans.Select(sc => new { sc.card_uid, sc.at, card = cardsByUid.GetValueOrDefault(sc.card_uid) });
+    return Results.Ok(new { success = true, session = view, scans = scanViews });
+});
+
+// POST /api/door/session/{id}/approve | deny | save
+app.MapPost("/api/door/session/{id}/{op}", (string id, string op, HttpContext ctx) =>
+{
+    var u = AuthService.GetCurrentUser(ctx);
+    if (u == null || u.role != "admin") return Results.StatusCode(403);   // [BẢO MẬT] chỉ admin
+    var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    lock (DoorSessionStore.Sync)
+    {
+        if (!DoorSessionStore.Sessions.TryGetValue(id.Trim().ToLower(), out var s))
+            return Results.Json(new { success = false, message = "Không tìm thấy phiên" }, statusCode: 404);
+        DoorSessionStore.Expire(s, now);
+
+        string? next = op.ToLower() switch
+        {
+            "approve" when s.status == "pending" => "approved",
+            "deny" when s.status == "pending" => "denied",
+            "save" when s.status == "approved" => "saved",
+            _ => null
+        };
+        if (next == null)
+            return Results.Json(new { success = false, message = $"Không thể '{op}' khi phiên đang ở trạng thái '{s.status}'", session = DoorSessionView(s, now) }, statusCode: 409);
+
+        s.status = next;
+        if (next == "approved") s.approved_at = now;
+        s.decided_by = u.full_name ?? u.username;
+        return Results.Ok(new { success = true, session = DoorSessionView(s, now) });
+    }
+});
+// [ESP-LOCK] hết
+
+// Đăng ký endpoint theo đúng định dạng người dùng yêu cầu: /api/?key=...&macid=...&timestamp=...&card_uid=...
+app.MapGet("/api", HandleDoorLockRequest);
+app.MapPost("/api", HandleDoorLockRequest);
+app.MapGet("/api/door", HandleDoorLockRequest);
+app.MapPost("/api/door", HandleDoorLockRequest);
+app.MapGet("/api/door-lock", HandleDoorLockRequest);
+app.MapPost("/api/door-lock", HandleDoorLockRequest);
+
+// Đăng ký các endpoints Thêm và Xóa Thẻ (Cards Management API)
+app.MapPost("/api/cards", async (HttpContext ctx) => { var r = await HandleAddCard(ctx); await r.ExecuteAsync(ctx); });
+app.MapPost("/api/cards/add", async (HttpContext ctx) => { var r = await HandleAddCard(ctx); await r.ExecuteAsync(ctx); });
+app.MapGet("/api/cards/add", async (HttpContext ctx) => { var r = await HandleAddCard(ctx); await r.ExecuteAsync(ctx); });
+app.MapPost("/api/door/cards", async (HttpContext ctx) => { var r = await HandleAddCard(ctx); await r.ExecuteAsync(ctx); });
+
+app.MapDelete("/api/cards/{card_uid}", async (string card_uid, HttpContext ctx) => { var r = await HandleDeleteCard(ctx, card_uid); await r.ExecuteAsync(ctx); });
+app.MapDelete("/api/cards", async (HttpContext ctx) => { var r = await HandleDeleteCard(ctx, null); await r.ExecuteAsync(ctx); });
+app.MapPost("/api/cards/delete", async (HttpContext ctx) => { var r = await HandleDeleteCard(ctx, null); await r.ExecuteAsync(ctx); });
+app.MapGet("/api/cards/delete", async (HttpContext ctx) => { var r = await HandleDeleteCard(ctx, null); await r.ExecuteAsync(ctx); });
+
+app.MapGet("/api/cards", async (HttpContext ctx) => { var r = await HandleListCards(ctx); await r.ExecuteAsync(ctx); });
+app.MapGet("/api/door/cards", async (HttpContext ctx) => { var r = await HandleListCards(ctx); await r.ExecuteAsync(ctx); });
+
+app.MapPost("/api/cards/toggle", async (HttpContext ctx) => { var r = await HandleToggleCard(ctx, null); await r.ExecuteAsync(ctx); });
+app.MapGet("/api/cards/toggle", async (HttpContext ctx) => { var r = await HandleToggleCard(ctx, null); await r.ExecuteAsync(ctx); });
+app.MapPost("/api/cards/{card_uid}/toggle", async (string card_uid, HttpContext ctx) => { var r = await HandleToggleCard(ctx, card_uid); await r.ExecuteAsync(ctx); });
+
+// Endpoint xem nhật ký lịch sử mở khóa cửa
+// [ESP-LOCK] Lọc theo ngày (Bao duyệt cách A): from/to = yyyy-MM-dd (giờ VN, như created_at), q = tìm theo tên lưu
+// trong lịch sử, uids = mã thẻ (dạng gọn, phân cách dấu phẩy) của người khớp tên trên web, offset = "Tải thêm".
+// Không truyền from/to: như cũ (lượt mới nhất). Lịch sử không giới hạn: mỗi lần chỉ lấy tối đa 500 dòng.
+app.MapGet("/api/door/logs", (int? limit, int? offset, string? from, string? to, string? q, string? uids, HttpContext ctx) =>
+{
+    var me = AuthService.GetCurrentUser(ctx);   // [BẢO MẬT] lịch sử ra vào chỉ admin
+    if (me == null || me.role != "admin") return Results.StatusCode(403);
+    var maxRows = Math.Clamp(limit ?? 50, 1, 500);
+    var skip = Math.Max(offset ?? 0, 0);
+    var where = new List<string>();
+    var p = new DynamicParameters();
+    p.Add("limit", maxRows + 1);   // lấy dư 1 dòng để biết còn nữa không
+    p.Add("offset", skip);
+    object Bound(DateTime d) => Database.IsPostgres ? d : d.ToString("yyyy-MM-dd HH:mm:ss");
+    var fmt = System.Globalization.CultureInfo.InvariantCulture;
+    if (DateTime.TryParseExact(from, "yyyy-MM-dd", fmt, System.Globalization.DateTimeStyles.None, out var fromDay))
+    {
+        where.Add("created_at >= @from");
+        p.Add("from", Bound(fromDay));
+    }
+    if (DateTime.TryParseExact(to, "yyyy-MM-dd", fmt, System.Globalization.DateTimeStyles.None, out var toDay))
+    {
+        where.Add("created_at < @to");
+        p.Add("to", Bound(toDay.AddDays(1)));
+    }
+    var search = new List<string>();
+    if (!string.IsNullOrWhiteSpace(q))
+    {
+        search.Add("LOWER(COALESCE(card_holder, '')) LIKE @q");
+        p.Add("q", "%" + q.Trim().ToLowerInvariant() + "%");
+    }
+    var uidList = (uids ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+        .Select(u => u.Replace(" ", "").ToUpperInvariant()).Take(500).ToList();
+    if (uidList.Count > 0)
+    {
+        search.Add("REPLACE(UPPER(COALESCE(card_uid, '')), ' ', '') IN @uids");
+        p.Add("uids", uidList);
+    }
+    if (search.Count > 0) where.Add("(" + string.Join(" OR ", search) + ")");
+
+    using var conn = Database.GetConnection();
+    // [POSTGRES] PostgreSQL trả giờ dạng "11/25/2026 20:41:20"; giao diện cần "yyyy-MM-dd HH:mm:ss" như SQLite
+    var caSel = Database.IsPostgres ? "to_char(created_at, 'YYYY-MM-DD HH24:MI:SS')" : "created_at";
+    var rows = conn.Query<DoorAccessLogDto>($@"
+        SELECT id, key_used, macid, card_uid, card_holder, device_timestamp, status, action, message, ip_address, {caSel} AS created_at
+        FROM door_access_logs
+        {(where.Count > 0 ? "WHERE " + string.Join(" AND ", where) : "")}
+        ORDER BY created_at DESC, id DESC -- [ESP-LOCK] theo giờ quẹt thật: lịch sử khóa gửi bù không chen lên đầu
+        LIMIT @limit OFFSET @offset", p).ToList();
+
+    var hasMore = rows.Count > maxRows;
+    var logs = hasMore ? rows.Take(maxRows).ToList() : rows;
+    return Results.Ok(new
+    {
+        success = true,
+        total = logs.Count,
+        has_more = hasMore,
+        logs
+    });
+});
+
+// Endpoint lấy cấu hình khóa cửa hiện tại
+// [GỌN] Cấu hình khóa: chỉ thời gian mở relay. Bí mật HMAC không đi qua web (lấy bằng tools/lay_bi_mat.py).
+app.MapGet("/api/door/settings", (HttpContext ctx) =>
+{
+    var u = AuthService.GetCurrentUser(ctx);
+    if (u == null || u.role != "admin") return Results.StatusCode(403);
+    using var conn = Database.GetConnection();
+    var durStr = conn.QueryFirstOrDefault<string>("SELECT value FROM system_settings WHERE key = 'door_relay_duration'") ?? "5";
+    int.TryParse(durStr, out var dur);
+
+    return Results.Ok(new
+    {
+        success = true,
+        relay_duration = dur > 0 ? dur : 5
+    });
+});
+
+// Endpoint cập nhật cấu hình khóa cửa (dành cho Admin / Leader)
+app.MapPost("/api/door/settings", (DoorSettingsRequest req, HttpContext ctx) =>
+{
+    var currentUser = AuthService.GetCurrentUser(ctx);
+    if (currentUser == null || currentUser.role != "admin")   // [BẢO MẬT] chỉ admin
+    {
+        return Results.StatusCode(403);
+    }
+
+    using var conn = Database.GetConnection();
+    if (req.relay_duration.HasValue && req.relay_duration.Value > 0)
+    {
+        conn.Execute("INSERT INTO system_settings (key, value) VALUES ('door_relay_duration', @v) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", new { v = req.relay_duration.Value.ToString() });
+    }
+
+    return Results.Ok(new { success = true, message = "Đã cập nhật cấu hình khóa cửa thành công!" });
+});
+
+// Endpoint mở khóa cửa từ xa từ giao diện web (Admin Remote Unlock)
+
+// Endpoint xóa nhật ký mở khóa cửa
+app.MapDelete("/api/door/logs", (HttpContext ctx) =>
+{
+    var currentUser = AuthService.GetCurrentUser(ctx);
+    if (currentUser == null || currentUser.role != "admin") return Results.StatusCode(403);
+
+    using var conn = Database.GetConnection();
+    conn.Execute("DELETE FROM door_access_logs");
+    return Results.Ok(new { success = true, message = "Đã xóa toàn bộ nhật ký mở khóa cửa!" });
 });
 
 if (hasFrontend)

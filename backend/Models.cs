@@ -402,3 +402,117 @@ public record UpdateCompetencyRequest(
     string? commitment_level,
     string? evidence_notes
 );
+
+public class DoorLockPayload
+{
+    public string? key { get; set; }
+    public string? macid { get; set; }
+    public string? mac { get; set; }
+    public string? timestamp { get; set; }
+    public string? format { get; set; }
+    public string? card_uid { get; set; }
+    public string? card { get; set; }
+    public string? rfid { get; set; }
+}
+
+public class DoorAccessLogDto
+{
+    public long id { get; set; }
+    public string? key_used { get; set; }
+    public string? macid { get; set; }
+    public string? card_uid { get; set; }
+    public string? card_holder { get; set; }
+    public string? device_timestamp { get; set; }
+    public string status { get; set; } = "";
+    public string action { get; set; } = "unlock";
+    public string? message { get; set; }
+    public string? ip_address { get; set; }
+    public string created_at { get; set; } = "";
+}
+
+public class DoorCardDto
+{
+    public long id { get; set; }
+    public string card_uid { get; set; } = "";
+    public string? card_holder { get; set; }
+    public long? user_id { get; set; }
+    public int is_active { get; set; } = 1;
+    public string? note { get; set; }
+    public string? card_type { get; set; } // [ESP-LOCK] staff | guard | guest
+    public string created_at { get; set; } = "";
+    public string? updated_at { get; set; }
+}
+
+public class CreateDoorCardRequest
+{
+    public string? card_uid { get; set; }
+    public string? card_holder { get; set; }
+    public long? user_id { get; set; }
+    public int? is_active { get; set; } = 1;
+    public string? note { get; set; }
+    public string? key { get; set; }
+    public bool? replace { get; set; } // [ESP-LOCK] người đã có thẻ: thay thẻ cũ
+    public string? card_type { get; set; } // [ESP-LOCK] staff | guard | guest
+}
+
+public class DeleteDoorCardRequest
+{
+    public string? card_uid { get; set; }
+    public long? id { get; set; }
+    public string? key { get; set; }
+}
+
+public class UpdateDoorCardRequest
+{
+    public string? card_holder { get; set; }
+    public long? user_id { get; set; }
+    public int? is_active { get; set; }
+    public string? note { get; set; }
+    public string? key { get; set; }
+}
+
+public record DoorSettingsRequest(int? relay_duration);
+
+// [ESP-LOCK] Phiên quản lý thẻ: giữ nút thoát hiểm 3s → web duyệt → sửa thẻ → Lưu.
+// Lưu trong RAM (phiên ngắn, tối đa ~11 phút); server khởi động lại thì phiên mất, khóa tự ngủ lại sau 30s.
+public class DoorSession
+{
+    public string id { get; set; } = "";
+    public string macid { get; set; } = "";
+    public string status { get; set; } = "pending";   // pending | approved | denied | saved | expired
+    public long created_at { get; set; }               // unix giây (UTC)
+    public long? approved_at { get; set; }
+    public long last_seen { get; set; }                // lần cuối khóa gọi lên
+    public string? decided_by { get; set; }            // tên admin bấm Đồng ý/Từ chối/Lưu
+    public List<DoorScan> scans { get; set; } = new(); // [ESP-LOCK] thẻ chạm vào khóa trong phiên (mới nhất trước, tối đa 20)
+}
+
+public class DoorScan
+{
+    public string card_uid { get; set; } = "";
+    public long at { get; set; }                       // unix giây (UTC)
+}
+
+public static class DoorSessionStore
+{
+    public const int PENDING_TIMEOUT = 60;    // chờ admin Đồng ý
+    public const int APPROVED_TIMEOUT = 600;  // thời gian chỉnh sửa tối đa
+    public const int LOCK_SILENT_TIMEOUT = 35; // khóa không hỏi nữa (khóa tự bỏ sau 30s)
+
+    public static readonly object Sync = new();
+    public static readonly Dictionary<string, DoorSession> Sessions = new();
+
+    // Gọi trong lock(Sync): cập nhật trạng thái hết hạn theo giờ hiện tại.
+    public static void Expire(DoorSession s, long now)
+    {
+        if (s.status == "pending" && now - s.created_at > PENDING_TIMEOUT) s.status = "expired";
+        else if (s.status == "approved" && now - (s.approved_at ?? s.created_at) > APPROVED_TIMEOUT) s.status = "expired";
+        if ((s.status == "pending" || s.status == "approved") && now - s.last_seen > LOCK_SILENT_TIMEOUT) s.status = "expired";
+    }
+
+    public static void Cleanup(long now)
+    {
+        foreach (var k in Sessions.Where(kv => now - kv.Value.created_at > 3600).Select(kv => kv.Key).ToList())
+            Sessions.Remove(k);
+    }
+}

@@ -15,8 +15,9 @@ import { CpLeaderboardPage } from "./pages/CpLeaderboardPage";
 import { EmailOutboxPage } from "./pages/EmailOutboxPage";
 import { EmailSettingsPage } from "./pages/EmailSettingsPage";
 import { TvDisplayPage } from "./pages/TvDisplayPage";
+import { DoorLockPage } from "./pages/DoorLockPage";
 
-const VALID_TABS = ["schedule", "tasks", "cp", "competency", "history", "notes", "feedback", "staff", "emails", "smtp"];
+const VALID_TABS = ["schedule", "tasks", "cp", "competency", "history", "notes", "feedback", "staff", "emails", "smtp", "door"];
 
 function getTabFromUrl() {
   if (typeof window === "undefined") return "schedule";
@@ -88,7 +89,8 @@ function MainContent() {
     if (!user) return;
     const isStaffRestricted = activeTab === "staff" && !canViewStaff && !canManageStaff;
     const isEmailRestricted = (activeTab === "emails" && !isAdmin && !isLeader) || (activeTab === "smtp" && !isAdmin);
-    if (isStaffRestricted || isEmailRestricted) {
+    const isDoorRestricted = activeTab === "door" && !isAdmin;
+    if (isStaffRestricted || isEmailRestricted || isDoorRestricted) {
       navigateToTab("schedule");
     }
   }, [user, activeTab, canManageStaff, canViewStaff, isAdmin, isLeader, navigateToTab]);
@@ -143,6 +145,7 @@ function MainContent() {
           {activeTab === "staff" && (canViewStaff || canManageStaff) && <StaffManagementPage onNavigateToCompetency={() => navigateToTab("competency")} />}
           {activeTab === "emails" && (isAdmin || isLeader) && <EmailOutboxPage />}
           {activeTab === "smtp" && isAdmin && <EmailSettingsPage />}
+          {activeTab === "door" && isAdmin && <DoorLockPage />}
         </main>
 
         {/* Footer */}
