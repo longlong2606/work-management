@@ -105,9 +105,13 @@ export async function fetchTvSchedule(dateStr) {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 4000); // 4s timeout
 
-    const url = `${API_BASE_URL}/tv/today${dateStr ? `?date=${dateStr}` : ""}`;
+    const params = new URLSearchParams();
+    if (dateStr) params.set("date", dateStr);
+    params.set("_t", String(Date.now()));
+    const url = `${API_BASE_URL}/tv/today?${params.toString()}`;
     const response = await fetch(url, {
       signal: controller.signal,
+      cache: "no-store",
       headers: { "Content-Type": "application/json" }
     });
     clearTimeout(timeoutId);

@@ -1521,10 +1521,16 @@ app.MapGet("/", (HttpContext ctx) =>
 });
 
 // ================= TV DISPLAY (KIOSK MODE) =================
-app.MapGet("/api/tv/today", (string? date) =>
+app.MapGet("/api/tv/today", (HttpContext ctx, string? date) =>
 {
-    var targetDate = string.IsNullOrWhiteSpace(date) ? DateTime.Now.ToString("yyyy-MM-dd") : date;
+    ctx.Response.Headers.CacheControl = "no-cache, no-store, must-revalidate";
+    ctx.Response.Headers.Pragma = "no-cache";
+    ctx.Response.Headers.Expires = "0";
+
+    var vnNow = DateTime.UtcNow.AddHours(7);
+    var targetDate = string.IsNullOrWhiteSpace(date) ? vnNow.ToString("yyyy-MM-dd") : date;
     using var conn = Database.GetConnection();
+    EnsureWeeklySchedule(conn, targetDate, targetDate);
 
     var regQuery = @"
         SELECT sr.id, sr.user_id, sr.shift_id, sr.work_date, sr.status, sr.note,
@@ -1558,7 +1564,7 @@ app.MapGet("/api/tv/today", (string? date) =>
     return Results.Ok(new
     {
         date = targetDate,
-        server_time = DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss"),
+        server_time = vnNow.ToString("yyyy-MM-ddTHH:mm:ss"),
         shifts = templates,
         registrations = regs,
         events = events
