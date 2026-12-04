@@ -1019,9 +1019,9 @@ export function TvDisplayPage({ onNavigateToManagement }) {
                       {/* Badge số lượng người */}
                       <span
                         style={{
-                          background: presentCount > 0 ? "#f0fdf4" : "#eff6ff",
-                          border: presentCount > 0 ? "1px solid #86efac" : "1px solid #bfdbfe",
-                          color: presentCount > 0 ? "#166534" : "#1d4ed8",
+                          background: "#eff6ff",
+                          border: "1px solid #bfdbfe",
+                          color: "#1d4ed8",
                           padding: "1px 6px",
                           borderRadius: 6,
                           fontSize: 11,
@@ -1031,7 +1031,7 @@ export function TvDisplayPage({ onNavigateToManagement }) {
                           gap: 3
                         }}
                       >
-                        <Users size={11} /> {presentCount}/{totalCount} có mặt
+                        <Users size={11} /> {presentCount}/{totalCount} người
                       </span>
 
                       {/* Nút Xem chi tiết */}

@@ -441,6 +441,24 @@ export function SchedulePage() {
   // Handle Check-in (Điểm danh / Báo có mặt)
   const handleCheckIn = async (shiftId, workDate, targetUserId = null, staffName = null) => {
     const effectiveTargetId = targetUserId || user?.id;
+    setSchedule((prev) => {
+      const idx = prev.findIndex(
+        (s) => s.shift_id === shiftId && s.work_date === workDate && Number(s.user_id) === Number(effectiveTargetId)
+      );
+      if (idx >= 0) {
+        return prev.map((s, i) => (i === idx ? { ...s, attendance_status: "present" } : s));
+      }
+      return [
+        ...prev,
+        {
+          id: `temp-${shiftId}-${workDate}-${effectiveTargetId}`,
+          user_id: effectiveTargetId,
+          shift_id: shiftId,
+          work_date: workDate,
+          attendance_status: "present",
+        },
+      ];
+    });
     try {
       const res = await api.checkInShift({
         userId: effectiveTargetId,
@@ -454,6 +472,7 @@ export function SchedulePage() {
         setRosterModal((prev) => ({ ...prev, rosterList: data || [] }));
       }
     } catch (err) {
+      await fetchSchedule();
       showToast("Lỗi khi điểm danh: " + (err.message || ""), "danger");
     }
   };
@@ -461,6 +480,13 @@ export function SchedulePage() {
   // Handle Cancel Check-in (Hủy điểm danh có mặt -> trở về chưa điểm danh)
   const handleCancelCheckIn = async (shiftId, workDate, targetUserId = null, staffName = null) => {
     const effectiveTargetId = targetUserId || user?.id;
+    setSchedule((prev) =>
+      prev.map((s) =>
+        s.shift_id === shiftId && s.work_date === workDate && Number(s.user_id) === Number(effectiveTargetId)
+          ? { ...s, attendance_status: "not_checked_in" }
+          : s
+      )
+    );
     try {
       const res = await api.cancelCheckIn({
         userId: effectiveTargetId,
@@ -474,6 +500,7 @@ export function SchedulePage() {
         setRosterModal((prev) => ({ ...prev, rosterList: data || [] }));
       }
     } catch (err) {
+      await fetchSchedule();
       showToast("Lỗi khi hủy điểm danh: " + (err.message || ""), "danger");
     }
   };
@@ -2032,13 +2059,12 @@ export function SchedulePage() {
                           }}
                         >
                           <div
-                            className={`schedule-slot-card ${isTargetPresent ? "is-present" : ""} ${day.isToday ? "is-today" : ""}`}
+                            className={`schedule-slot-card ${day.isToday ? "is-today" : ""}`}
                             onClick={() => openRosterModal(shift, day)}
                             style={{
-                              border: isTargetPresent ? "1.5px solid #86efac" : "1px solid #e2e8f0",
-                              background: isTargetPresent ? "#f0fdf4" : undefined,
+                              border: "1px solid #e2e8f0",
                             }}
-                            title={`Đã có mặt: ${presentCount}/${slotTotal} người • Bấm để xem danh sách & điểm danh`}
+                            title={`Đã điểm danh: ${presentCount}/${slotTotal} người • Bấm để xem danh sách & điểm danh`}
                           >
                             {/* Dòng 1: Đội ngũ & Nút điểm danh nhanh */}
                             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", minHeight: 22, position: "relative", width: "100%" }}>
@@ -2049,20 +2075,20 @@ export function SchedulePage() {
                                   gap: 4.5,
                                   fontSize: 11,
                                   fontWeight: 700,
-                                  color: presentCount > 0 ? "#16a34a" : "#64748b",
+                                  color: presentCount > 0 ? "#1e293b" : "#64748b",
                                   whiteSpace: "nowrap",
                                   flexShrink: 0,
                                 }}
                               >
                                 <Users
                                   size={13}
-                                  color={presentCount > 0 ? "#16a34a" : "#94a3b8"}
+                                  color={presentCount > 0 ? "#475569" : "#94a3b8"}
                                   style={{ flexShrink: 0 }}
                                 />
-                                <span style={{ whiteSpace: "nowrap" }}>{presentCount}/{slotTotal} có mặt</span>
+                                <span style={{ whiteSpace: "nowrap" }}>{presentCount}/{slotTotal} người</span>
                               </div>
 
-                              {/* Hover Quick Actions: Báo có mặt / Hủy có mặt */}
+                              {/* Hover Quick Actions: Điểm danh / Hủy */}
                               <div
                                 className="schedule-cell-actions"
                                 onClick={(e) => e.stopPropagation()}
@@ -2071,17 +2097,17 @@ export function SchedulePage() {
                                   <div style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
                                     <span
                                       style={{
-                                        background: "#dcfce7",
-                                        border: "1px solid #86efac",
+                                        background: "#f1f5f9",
+                                        border: "1px solid #cbd5e1",
                                         borderRadius: 4,
                                         padding: "2px 5px",
                                         fontSize: 9,
                                         fontWeight: 700,
-                                        color: "#166534",
+                                        color: "#334155",
                                         whiteSpace: "nowrap",
                                       }}
                                     >
-                                      🟢 Có mặt
+                                      Đã báo
                                     </span>
                                     {(isAdmin || effectiveUser?.id === user?.id) && (
                                       <button
@@ -2107,20 +2133,19 @@ export function SchedulePage() {
                                   <button
                                     onClick={() => handleCheckIn(shift.id, day.dateStr, effectiveUser?.id, effectiveUser?.full_name)}
                                     style={{
-                                      background: "#16a34a",
-                                      border: "none",
+                                      background: "#eff6ff",
+                                      border: "1px solid #bfdbfe",
                                       borderRadius: 4,
                                       padding: "2px 6px",
                                       fontSize: 9.5,
-                                      fontWeight: 800,
-                                      color: "#ffffff",
+                                      fontWeight: 700,
+                                      color: "#1d4ed8",
                                       cursor: "pointer",
                                       whiteSpace: "nowrap",
-                                      boxShadow: "0 1px 3px rgba(22, 163, 74, 0.3)",
                                     }}
                                     title={effectiveUser?.id === user?.id ? "Bấm để điểm danh có mặt ca này" : `Điểm danh có mặt cho ${effectiveUser?.full_name || effectiveUser?.username}`}
                                   >
-                                    🟢 Báo có mặt
+                                    Điểm danh
                                   </button>
                                 )}
                                 {isAdmin && (
@@ -2384,7 +2409,7 @@ export function SchedulePage() {
                   className="card"
                   style={{
                     padding: 16,
-                    borderLeft: isDayTargetCheckedIn ? "4px solid #16a34a" : "4px solid #3b82f6",
+                    borderLeft: "4px solid #3b82f6",
                   }}
                 >
                   <div
@@ -2432,16 +2457,16 @@ export function SchedulePage() {
                             <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                               <span
                                 style={{
-                                  background: "#dcfce7",
-                                  border: "1px solid #86efac",
-                                  color: "#166534",
+                                  background: "#f1f5f9",
+                                  border: "1px solid #cbd5e1",
+                                  color: "#334155",
                                   borderRadius: 6,
                                   padding: "6px 12px",
                                   fontWeight: 700,
                                   fontSize: 12,
                                 }}
                               >
-                                ✓ Đã có mặt
+                                ✓ Đã báo
                               </span>
                               {(isAdmin || effectiveUser?.id === user?.id) && (
                                 <button
@@ -2468,19 +2493,18 @@ export function SchedulePage() {
                           <button
                             onClick={() => handleCheckIn(shift.id, currentDate, effectiveUser?.id, effectiveUser?.full_name)}
                             style={{
-                              background: "#16a34a",
+                              background: "#2563eb",
                               border: "none",
                               color: "#ffffff",
                               borderRadius: 6,
                               padding: "6px 14px",
-                              fontWeight: 800,
+                              fontWeight: 700,
                               fontSize: 12,
                               cursor: "pointer",
-                              boxShadow: "0 2px 4px rgba(22, 163, 74, 0.25)",
                             }}
                             title={effectiveUser?.id === user?.id ? "Báo có mặt ca này" : `Điểm danh có mặt cho ${effectiveUser?.full_name || effectiveUser?.username}`}
                           >
-                            🟢 Báo có mặt
+                            Điểm danh
                           </button>
                         );
                       })()}
@@ -2489,7 +2513,7 @@ export function SchedulePage() {
                         className="btn btn-primary btn-sm"
                         style={{ display: "flex", alignItems: "center", gap: 6 }}
                       >
-                        <Users size={14} /> {totalMembers > 0 ? `Xem ${presentInShift.length}/${totalMembers} Đã điểm danh (Chi tiết)` : "Điểm danh"}
+                        <Users size={14} /> {totalMembers > 0 ? `Xem ${presentInShift.length}/${totalMembers} người (Chi tiết)` : "Điểm danh"}
                       </button>
                     </div>
                   </div>
@@ -2497,10 +2521,10 @@ export function SchedulePage() {
                   {/* Summary row */}
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
                     <div style={{ fontSize: 13, color: "#334155", fontWeight: 600 }}>
-                      👥 Đội ngũ: <strong>{presentInShift.length}/{totalMembers} người đã điểm danh có mặt</strong> •{" "}
+                      👥 Đội ngũ: <strong>{presentInShift.length}/{totalMembers} người</strong> •{" "}
                       {isDayTargetCheckedIn ? (
-                        <span style={{ color: "#16a34a", fontWeight: 700 }}>
-                          🟢 Đã điểm danh có mặt (+1.5h KPI)
+                        <span style={{ color: "#334155", fontWeight: 700 }}>
+                          ✓ Đã điểm danh (+1.5h KPI)
                         </span>
                       ) : (
                         <span style={{ color: "#64748b", fontWeight: 600 }}>
