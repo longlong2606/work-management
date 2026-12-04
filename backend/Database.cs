@@ -455,6 +455,19 @@ public static class Database
 
             EnsureColumn(conn, "subtask_assignees", "contribution_pct", "INTEGER DEFAULT 100");
 
+            // Chuyển các ca tự sinh theo mặc định cũ ('Lịch trực định kỳ', chưa từng bấm điểm danh/chỉnh giờ) về 'not_checked_in'
+            try
+            {
+                conn.Execute(@"
+                    UPDATE shift_registrations
+                    SET attendance_status = 'not_checked_in'
+                    WHERE attendance_status = 'present'
+                      AND note = 'Lịch trực định kỳ'
+                      AND actual_hours IS NULL;
+                ");
+            }
+            catch { }
+
             try
             {
                 conn.Execute(@"CREATE TABLE IF NOT EXISTS competency_evaluations (

@@ -459,6 +459,15 @@ export function SchedulePage() {
         },
       ];
     });
+    setRosterModal((prev) => {
+      if (!prev.open || prev.shift?.id !== shiftId || prev.day?.dateStr !== workDate) return prev;
+      return {
+        ...prev,
+        rosterList: prev.rosterList.map((m) =>
+          Number(m.user_id) === Number(effectiveTargetId) ? { ...m, attendance_status: "present" } : m
+        ),
+      };
+    });
     try {
       const res = await api.checkInShift({
         userId: effectiveTargetId,
@@ -487,6 +496,15 @@ export function SchedulePage() {
           : s
       )
     );
+    setRosterModal((prev) => {
+      if (!prev.open || prev.shift?.id !== shiftId || prev.day?.dateStr !== workDate) return prev;
+      return {
+        ...prev,
+        rosterList: prev.rosterList.map((m) =>
+          Number(m.user_id) === Number(effectiveTargetId) ? { ...m, attendance_status: "not_checked_in" } : m
+        ),
+      };
+    });
     try {
       const res = await api.cancelCheckIn({
         userId: effectiveTargetId,
@@ -2025,9 +2043,10 @@ export function SchedulePage() {
                           s.actual_hours !== null &&
                           s.actual_hours !== undefined
                       );
-                      const targetRegInSlot = activeUserId
+                      const targetUserId = effectiveUser?.id;
+                      const targetRegInSlot = targetUserId
                         ? schedule.find(
-                            (s) => s.shift_id === shift.id && s.work_date === day.dateStr && s.user_id === activeUserId
+                            (s) => s.shift_id === shift.id && s.work_date === day.dateStr && Number(s.user_id) === Number(targetUserId)
                           )
                         : null;
                       const isTargetPresent = targetRegInSlot?.attendance_status === "present";
@@ -2396,9 +2415,10 @@ export function SchedulePage() {
                   isEventActiveOnDate(e, currentDate)
               );
 
-              const targetDayReg = activeUserId
+              const targetUserId = effectiveUser?.id;
+              const targetDayReg = targetUserId
                 ? schedule.find(
-                    (s) => s.shift_id === shift.id && s.work_date === currentDate && s.user_id === activeUserId
+                    (s) => s.shift_id === shift.id && s.work_date === currentDate && Number(s.user_id) === Number(targetUserId)
                   )
                 : null;
               const isDayTargetCheckedIn = targetDayReg?.attendance_status === "present";
