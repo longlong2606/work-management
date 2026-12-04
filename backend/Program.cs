@@ -1397,6 +1397,7 @@ app.MapGet("/api/cp/leaderboard", (HttpContext ctx) =>
         FROM users u
         LEFT JOIN cp_transactions cpt ON u.id = cpt.user_id
         WHERE u.role NOT IN ('guest', 'admin')
+          AND (u.status IS NULL OR u.status != 'deleted')
         GROUP BY u.id, u.username, u.full_name, u.role, u.department
         ORDER BY total_cp DESC, subtasks_finished DESC, u.full_name ASC").ToList();
 
@@ -1536,6 +1537,7 @@ app.MapGet("/api/tv/today", (string? date) =>
         JOIN users u ON sr.user_id = u.id
         JOIN shift_templates st ON sr.shift_id = st.id
         WHERE sr.work_date = @date
+          AND (u.status IS NULL OR u.status != 'deleted')
         ORDER BY sr.shift_id ASC, u.full_name ASC";
     var regs = conn.Query(regQuery, new { date = targetDate });
 
@@ -1573,7 +1575,7 @@ app.MapPost("/api/auth/forgot-password", (ForgotPasswordRequest req) =>
 
     using var conn = Database.GetConnection();
     var user = conn.QueryFirstOrDefault<UserEntity>(
-        "SELECT id, username, full_name, email, phone, role FROM users WHERE LOWER(username) = LOWER(@id) OR LOWER(email) = LOWER(@id)",
+        "SELECT id, username, full_name, email, phone, role FROM users WHERE (LOWER(username) = LOWER(@id) OR LOWER(email) = LOWER(@id)) AND (status = 'active' OR status IS NULL)",
         new { id = req.identifier.Trim() });
 
     if (user == null)
@@ -1748,14 +1750,25 @@ app.MapPut("/api/auth/profile", (UpdateProfileRequest req, HttpContext ctx) =>
 
 
 // ================= USERS MANAGEMENT =================
-app.MapGet("/api/users", (HttpContext ctx) =>
+app.MapGet("/api/users", (bool? include_deleted, HttpContext ctx) =>
 {
     var currentUser = AuthService.GetCurrentUser(ctx);
     if (currentUser == null) return Results.Unauthorized();
 
+    bool includeDeleted = include_deleted == true && currentUser.role == "admin";
     using var conn = Database.GetConnection();
-    var users = conn.Query(
-        "SELECT id, username, full_name, email, phone, role, department, status, created_at FROM users ORDER BY id ASC");
+    var sql = @"
+        SELECT u.id, u.username, u.full_name, u.email, u.phone, u.role, u.department, u.status, u.created_at, u.deleted_at,
+               COALESCE((SELECT SUM(cpt.cp_earned) FROM cp_transactions cpt WHERE cpt.user_id = u.id), 0) AS total_cp,
+               COALESCE((SELECT COUNT(DISTINCT sa.subtask_id) FROM subtask_assignees sa WHERE sa.user_id = u.id), 0) AS subtasks_count
+        FROM users u ";
+    if (!includeDeleted)
+    {
+        sql += "WHERE (u.status IS NULL OR u.status != 'deleted') ";
+    }
+    sql += "ORDER BY u.id ASC";
+
+    var users = conn.Query(sql);
     return Results.Ok(users);
 });
 
@@ -1765,9 +1778,13 @@ app.MapPost("/api/users", (CreateUserRequest req, HttpContext ctx) =>
     if (currentUser == null || currentUser.role != "admin") return Results.StatusCode(403);
 
     using var conn = Database.GetConnection();
-    var exists = conn.ExecuteScalar<int>("SELECT COUNT(*) FROM users WHERE username = @u", new { u = req.username });
-    if (exists > 0)
+    var existingUser = conn.QueryFirstOrDefault<dynamic>("SELECT id, status FROM users WHERE username = @u", new { u = req.username });
+    if (existingUser != null)
     {
+        if ((string)(existingUser.status ?? "") == "deleted")
+        {
+            return Results.BadRequest(new { detail = "Tên đăng nhập này thuộc tài khoản đã xóa (còn lưu dữ liệu CP & nhiệm vụ). Vui lòng vào mục 'Tài khoản đã xóa' để Khôi phục lại!" });
+        }
         return Results.BadRequest(new { detail = "Tên đăng nhập đã tồn tại trên hệ thống!" });
     }
 
@@ -1817,7 +1834,7 @@ app.MapPut("/api/users/{id:long}", (long id, UpdateUserRequest req, HttpContext 
     return Results.Ok(new { message = "Cập nhật thông tin nhân sự thành công!" });
 });
 
-app.MapDelete("/api/users/{id:long}", (long id, HttpContext ctx) =>
+app.MapDelete("/api/users/{id:long}", (long id, bool? permanent, HttpContext ctx) =>
 {
     var currentUser = AuthService.GetCurrentUser(ctx);
     if (currentUser == null || currentUser.role != "admin") 
@@ -1827,12 +1844,42 @@ app.MapDelete("/api/users/{id:long}", (long id, HttpContext ctx) =>
         return Results.BadRequest(new { detail = "Bạn không thể tự xóa tài khoản của chính mình đang đăng nhập!" });
 
     using var conn = Database.GetConnection();
-    var user = conn.QueryFirstOrDefault<dynamic>("SELECT id, role, username, full_name FROM users WHERE id = @id", new { id });
+    var user = conn.QueryFirstOrDefault<dynamic>("SELECT id, role, username, full_name, status FROM users WHERE id = @id", new { id });
     if (user == null) return Results.NotFound(new { detail = "Không tìm thấy tài khoản nhân sự này!" });
 
     string uname = (string)(user.username ?? "");
     if (uname == "admin" || id == 1)
         return Results.BadRequest(new { detail = "Không thể xóa tài khoản Quản trị viên gốc (admin) của hệ thống!" });
+
+    if (permanent != true)
+    {
+        if ((string)(user.status ?? "") == "deleted")
+            return Results.BadRequest(new { detail = "Tài khoản này đã nằm trong danh sách đã xóa!" });
+
+        using var softTx = conn.BeginTransaction();
+        try
+        {
+            conn.Execute("UPDATE users SET status = 'deleted', deleted_at = CURRENT_TIMESTAMP WHERE id = @id", new { id }, softTx);
+
+            var nowDt = DateTime.SpecifyKind(DateTime.UtcNow.AddHours(7), DateTimeKind.Unspecified);
+            object nowVal = Database.IsPostgres ? nowDt : nowDt.ToString("yyyy-MM-dd HH:mm:ss");
+            conn.Execute("UPDATE door_cards SET is_active = 0, updated_at = @now WHERE user_id = @id", new { now = nowVal, id }, softTx);
+
+            softTx.Commit();
+            TouchDoorCards();
+
+            return Results.Ok(new
+            {
+                message = $"Đã xóa tài khoản {user.full_name ?? uname} (toàn bộ điểm CP, nhiệm vụ và lịch sử vẫn được giữ nguyên, có thể khôi phục bất cứ lúc nào)!",
+                soft_deleted = true
+            });
+        }
+        catch (Exception ex)
+        {
+            softTx.Rollback();
+            return Results.Problem(detail: "Lỗi khi xóa tài khoản: " + ex.Message, statusCode: 500);
+        }
+    }
 
     using var tx = conn.BeginTransaction();
     try
@@ -1843,7 +1890,9 @@ app.MapDelete("/api/users/{id:long}", (long id, HttpContext ctx) =>
         conn.Execute("UPDATE subtasks SET created_by = @adminId WHERE created_by = @id", new { adminId = currentUser.id, id }, tx);
 
         // 2. Clean dependent records
-        conn.Execute("UPDATE door_cards SET user_id = NULL WHERE user_id = @id", new { id }, tx);
+        var nowDtPerm = DateTime.SpecifyKind(DateTime.UtcNow.AddHours(7), DateTimeKind.Unspecified);
+        object nowValPerm = Database.IsPostgres ? nowDtPerm : nowDtPerm.ToString("yyyy-MM-dd HH:mm:ss");
+        conn.Execute("UPDATE door_cards SET user_id = NULL, is_active = 0, updated_at = @now WHERE user_id = @id", new { now = nowValPerm, id }, tx);
         conn.Execute("DELETE FROM subtask_comments WHERE user_id = @id", new { id }, tx);
         conn.Execute("DELETE FROM subtask_assignees WHERE user_id = @id", new { id }, tx);
         conn.Execute("UPDATE shift_registrations SET absence_approved_by = NULL WHERE absence_approved_by = @id", new { id }, tx);
@@ -1860,6 +1909,7 @@ app.MapDelete("/api/users/{id:long}", (long id, HttpContext ctx) =>
         // 3. Delete user
         conn.Execute("DELETE FROM users WHERE id = @id", new { id }, tx);
         tx.Commit();
+        TouchDoorCards();
 
         return Results.Ok(new { message = $"Đã xóa vĩnh viễn tài khoản {user.full_name ?? uname} khỏi hệ thống thành công!" });
     }
@@ -1868,6 +1918,25 @@ app.MapDelete("/api/users/{id:long}", (long id, HttpContext ctx) =>
         tx.Rollback();
         return Results.Problem(detail: "Lỗi khi xóa tài khoản: " + ex.Message, statusCode: 500);
     }
+});
+
+app.MapPost("/api/users/{id:long}/restore", (long id, HttpContext ctx) =>
+{
+    var currentUser = AuthService.GetCurrentUser(ctx);
+    if (currentUser == null || currentUser.role != "admin")
+        return Results.Json(new { detail = "Chỉ Quản trị viên (Admin) mới có quyền khôi phục tài khoản nhân sự!" }, statusCode: 403);
+
+    using var conn = Database.GetConnection();
+    var user = conn.QueryFirstOrDefault<dynamic>("SELECT id, username, full_name, status FROM users WHERE id = @id", new { id });
+    if (user == null)
+        return Results.NotFound(new { detail = "Không tìm thấy tài khoản nhân sự này!" });
+
+    if ((string)(user.status ?? "") != "deleted")
+        return Results.BadRequest(new { detail = "Tài khoản này đang hoạt động, không cần khôi phục!" });
+
+    conn.Execute("UPDATE users SET status = 'active', deleted_at = NULL WHERE id = @id", new { id });
+    string uname = (string)(user.username ?? "");
+    return Results.Ok(new { message = $"Đã khôi phục tài khoản {user.full_name ?? uname} cùng toàn bộ điểm CP, nhiệm vụ và lịch sử thành công!" });
 });
 
 
@@ -1950,7 +2019,7 @@ app.MapGet("/api/roles", (HttpContext ctx) =>
                COUNT(u.id) as user_count,
                r.created_at
         FROM roles r
-        LEFT JOIN users u ON u.role = r.id
+        LEFT JOIN users u ON u.role = r.id AND (u.status IS NULL OR u.status != 'deleted')
         GROUP BY r.id, r.display_name, r.description, r.color, r.is_system, r.can_manage_schedule, r.can_manage_tasks, r.can_manage_staff, r.can_evaluate, r.can_manage_cp, r.created_at
         ORDER BY r.is_system DESC, r.id ASC");
     return Results.Ok(roles);
@@ -2060,7 +2129,7 @@ app.MapGet("/api/departments", (HttpContext ctx) =>
         SELECT d.id, d.name, d.code, d.description, d.manager_name, d.color, d.created_at,
                COUNT(u.id) as member_count
         FROM departments d
-        LEFT JOIN users u ON u.department = d.name
+        LEFT JOIN users u ON u.department = d.name AND (u.status IS NULL OR u.status != 'deleted')
         GROUP BY d.id, d.name, d.code, d.description, d.manager_name, d.color, d.created_at
         ORDER BY d.id ASC");
     return Results.Ok(depts);
@@ -2389,6 +2458,7 @@ app.MapGet("/api/shifts/schedule", (string start_date, string end_date, HttpCont
         JOIN shift_templates st ON sr.shift_id = st.id
         LEFT JOIN shift_templates tgt ON sr.target_shift_id = tgt.id
         WHERE sr.work_date >= @start AND sr.work_date <= @end
+          AND (u.status IS NULL OR u.status != 'deleted')
         ORDER BY sr.work_date ASC, sr.shift_id ASC";
 
     var rows = conn.Query(query, new { start = start_date, end = end_date });

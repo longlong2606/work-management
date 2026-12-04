@@ -21,6 +21,7 @@ import {
   Shield,
   Plus,
   Trash2,
+  RotateCcw,
   Search,
   Filter,
   Check,
@@ -97,6 +98,8 @@ export function StaffManagementPage({ onNavigateToCompetency }) {
   const [showDeleteModal, setShowDeleteModal] = useState(false);
   const [deleteTargetUserId, setDeleteTargetUserId] = useState("");
   const [deleteSubmitting, setDeleteSubmitting] = useState(false);
+  const [viewSection, setViewSection] = useState("active");
+  const [restoringId, setRestoringId] = useState(null);
 
   // Department Modal states
   const [showDeptModal, setShowDeptModal] = useState(false);
@@ -124,7 +127,7 @@ export function StaffManagementPage({ onNavigateToCompetency }) {
     try {
       setLoading(true);
       const [uData, dData, rData] = await Promise.all([
-        api.getUsers().catch(() => []),
+        api.getUsers(canManageStaff).catch(() => []),
         api.getDepartments().catch(() => []),
         api.getRoles().catch(() => [])
       ]);
@@ -148,7 +151,7 @@ export function StaffManagementPage({ onNavigateToCompetency }) {
 
   useEffect(() => {
     loadAllData();
-  }, []);
+  }, [canManageStaff]);
 
   // Map roles by ID for quick lookup
   const roleMap = useMemo(() => {
@@ -157,9 +160,12 @@ export function StaffManagementPage({ onNavigateToCompetency }) {
     return map;
   }, [roles]);
 
+  const activeUsers = useMemo(() => users.filter((u) => u.status !== "deleted"), [users]);
+  const deletedUsers = useMemo(() => users.filter((u) => u.status === "deleted"), [users]);
+
   // Filtered Users
   const filteredUsers = useMemo(() => {
-    return users.filter(u => {
+    return activeUsers.filter(u => {
       const matchSearch = !searchTerm ||
         u.full_name?.toLowerCase().includes(searchTerm.toLowerCase()) ||
         u.username?.toLowerCase().includes(searchTerm.toLowerCase()) ||
@@ -171,7 +177,7 @@ export function StaffManagementPage({ onNavigateToCompetency }) {
 
       return matchSearch && matchRole && matchStatus;
     });
-  }, [users, searchTerm, filterRole, filterStatus]);
+  }, [activeUsers, searchTerm, filterRole, filterStatus]);
 
   // 1. Create User
   const handleCreateUser = async (e) => {
@@ -251,18 +257,49 @@ export function StaffManagementPage({ onNavigateToCompetency }) {
       showToastMsg("Không thể xóa tài khoản Quản trị viên gốc (admin) của hệ thống!", "danger");
       return;
     }
-    if (!window.confirm(`⚠️ CẢNH BÁO QUẢN TRỊ VIÊN:\n\nBạn có chắc chắn muốn XÓA VĨNH VIỄN tài khoản "${u.full_name || u.username}" (@${u.username}) khỏi hệ thống không?\n\nToàn bộ dữ liệu ca trực, lịch học, điểm năng lực và phân công nhiệm vụ của nhân sự này sẽ được xóa hoặc chuyển giao.`)) {
+    if (!window.confirm(`Xác nhận XÓA TÀI KHOẢN "${u.full_name || u.username}" (@${u.username})?\n\n• Tài khoản sẽ bị ngưng hoạt động & ẩn khỏi danh sách nhân sự (và tự động tạm khóa thẻ từ nếu có).\n• Toàn bộ dữ liệu Điểm CP, Nhiệm vụ, Đánh giá & Lịch sử ca trực VẪN ĐƯỢC GIỮ NGUYÊN 100% và có thể khôi phục bất cứ lúc nào ở mục "Tài khoản đã xóa".`)) {
       return;
     }
     try {
       setDeleteSubmitting(true);
-      const res = await api.deleteUser(u.id);
-      showToastMsg(res.message || "Xóa tài khoản nhân sự thành công!");
+      const res = await api.deleteUser(u.id, false);
+      showToastMsg(res.message || "Đã xóa tài khoản nhân sự (dữ liệu CP & nhiệm vụ vẫn được bảo toàn)!");
       if (editUser && Number(editUser.id) === Number(u.id)) setEditUser(null);
       if (showDeleteModal) setShowDeleteModal(false);
       loadAllData();
     } catch (err) {
       showToastMsg(err.message || "Xóa nhân sự thất bại!", "danger");
+    } finally {
+      setDeleteSubmitting(false);
+    }
+  };
+
+  const handleRestoreUser = async (u) => {
+    if (!canManageStaff || !u) return;
+    try {
+      setRestoringId(u.id);
+      const res = await api.restoreUser(u.id);
+      showToastMsg(res.message || `Đã khôi phục tài khoản ${u.full_name || u.username}!`);
+      loadAllData();
+    } catch (err) {
+      showToastMsg(err.message || "Khôi phục tài khoản thất bại!", "danger");
+    } finally {
+      setRestoringId(null);
+    }
+  };
+
+  const handlePermanentDeleteUser = async (u) => {
+    if (!canManageStaff || !u) return;
+    if (!window.confirm(`⚠️ CẢNH BÁO XÓA VĨNH VIỄN (KHÔNG THỂ KHÔI PHỤC):\n\nBạn có chắc chắn muốn XÓA SẠCH hoàn toàn tài khoản "${u.full_name || u.username}" (@${u.username})?\n\nHành động này sẽ XÓA VĨNH VIỄN toàn bộ ${Number(u.total_cp || 0).toFixed(1)} CP, lịch sử nhiệm vụ và ca trực của tài khoản này khỏi database!`)) {
+      return;
+    }
+    try {
+      setDeleteSubmitting(true);
+      const res = await api.deleteUser(u.id, true);
+      showToastMsg(res.message || "Đã xóa vĩnh viễn tài khoản!");
+      loadAllData();
+    } catch (err) {
+      showToastMsg(err.message || "Xóa vĩnh viễn thất bại!", "danger");
     } finally {
       setDeleteSubmitting(false);
     }
@@ -413,6 +450,169 @@ export function StaffManagementPage({ onNavigateToCompetency }) {
 
 
       <div>
+        {canManageStaff && (
+          <div style={{ display: "flex", gap: 8, marginBottom: 16, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              onClick={() => setViewSection("active")}
+              className={`btn ${viewSection === "active" ? "btn-primary" : "btn-secondary"}`}
+              style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13 }}
+            >
+              <Users size={15} /> Nhân sự hiện tại ({activeUsers.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewSection("deleted")}
+              className={`btn ${viewSection === "deleted" ? "btn-primary" : "btn-secondary"}`}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                fontSize: 13,
+                background: viewSection === "deleted" ? "#dc2626" : undefined,
+                borderColor: viewSection === "deleted" ? "#dc2626" : undefined,
+                color: viewSection === "deleted" ? "#ffffff" : (deletedUsers.length > 0 ? "#dc2626" : undefined),
+              }}
+            >
+              <RotateCcw size={15} /> Tài khoản đã xóa ({deletedUsers.length})
+            </button>
+          </div>
+        )}
+
+        {viewSection === "deleted" && canManageStaff ? (
+          <div className="glass-card" style={{ overflow: "hidden" }}>
+            <div style={{
+              padding: "14px 20px",
+              background: "#fffbeb",
+              borderBottom: "1px solid #fde68a",
+              fontSize: 13,
+              color: "#92400e",
+              lineHeight: 1.5,
+            }}>
+              💾 <strong>Bảo toàn dữ liệu:</strong> Các tài khoản bên dưới đã bị ngưng đăng nhập & ẩn khỏi hệ thống, nhưng <strong>toàn bộ Điểm CP, Nhiệm vụ, Đánh giá & Lịch sử ca trực vẫn được giữ nguyên 100%</strong>. Bấm <strong>Khôi phục</strong> để kích hoạt lại ngay.
+            </div>
+            <div style={{ overflowX: "auto" }}>
+              <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13, textAlign: "left" }}>
+                <thead>
+                  <tr style={{ background: "#f8fafc", borderBottom: "1px solid var(--border)" }}>
+                    <th style={{ padding: "14px 20px", fontWeight: 700, color: "#475569" }}>Nhân viên</th>
+                    <th style={{ padding: "14px 20px", fontWeight: 700, color: "#475569" }}>Tên đăng nhập</th>
+                    <th style={{ padding: "14px 20px", fontWeight: 700, color: "#475569" }}>Vai trò</th>
+                    <th style={{ padding: "14px 20px", fontWeight: 700, color: "#475569" }}>Dữ liệu bảo toàn</th>
+                    <th style={{ padding: "14px 20px", fontWeight: 700, color: "#475569" }}>Thời điểm xóa</th>
+                    <th style={{ padding: "14px 20px", fontWeight: 700, color: "#475569", textAlign: "center" }}>Thao tác</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {deletedUsers.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} style={{ padding: "40px 20px", textAlign: "center", color: "var(--text-muted)" }}>
+                        Không có tài khoản nào trong mục đã xóa.
+                      </td>
+                    </tr>
+                  ) : (
+                    deletedUsers.map((u) => {
+                      const userRoleObj = roleMap[u.role] || { display_name: u.role, color: "#64748b" };
+                      return (
+                        <tr key={u.id} style={{ borderBottom: "1px solid #f1f5f9" }}>
+                          <td style={{ padding: "14px 20px" }}>
+                            <div style={{ fontWeight: 700, color: "#0f172a" }}>{u.full_name}</div>
+                            <div style={{ fontSize: 11.5, color: "#64748b" }}>{u.email}{u.phone ? ` • ${u.phone}` : ""}</div>
+                          </td>
+                          <td style={{ padding: "14px 20px", fontFamily: "monospace", color: "#334155" }}>
+                            @{u.username}
+                          </td>
+                          <td style={{ padding: "14px 20px" }}>
+                            <span style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 4,
+                              padding: "3px 8px",
+                              borderRadius: 6,
+                              fontSize: 11.5,
+                              fontWeight: 700,
+                              background: `${userRoleObj.color}15`,
+                              color: userRoleObj.color,
+                            }}>
+                              {userRoleObj.display_name}
+                            </span>
+                          </td>
+                          <td style={{ padding: "14px 20px" }}>
+                            <span style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 6,
+                              padding: "4px 10px",
+                              borderRadius: 6,
+                              background: "#eff6ff",
+                              color: "#1d4ed8",
+                              fontWeight: 700,
+                              fontSize: 12,
+                            }}>
+                              🏆 {Number(u.total_cp || 0).toFixed(1)} CP • {u.subtasks_count || 0} mục việc
+                            </span>
+                          </td>
+                          <td style={{ padding: "14px 20px", color: "#64748b", fontSize: 12 }}>
+                            {u.deleted_at ? String(u.deleted_at).replace("T", " ").slice(0, 19) : "---"}
+                          </td>
+                          <td style={{ padding: "14px 20px", textAlign: "center" }}>
+                            <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                              <button
+                                type="button"
+                                onClick={() => handleRestoreUser(u)}
+                                disabled={restoringId === u.id}
+                                className="btn btn-sm"
+                                style={{
+                                  padding: "5px 12px",
+                                  fontSize: 12,
+                                  fontWeight: 700,
+                                  color: "#ffffff",
+                                  background: "#059669",
+                                  border: "none",
+                                  borderRadius: 6,
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 5,
+                                  cursor: "pointer",
+                                }}
+                                title={`Khôi phục tài khoản ${u.full_name}`}
+                              >
+                                <RotateCcw size={13} /> {restoringId === u.id ? "Đang khôi phục..." : "Khôi phục"}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handlePermanentDeleteUser(u)}
+                                disabled={deleteSubmitting}
+                                className="btn btn-sm"
+                                style={{
+                                  padding: "5px 10px",
+                                  fontSize: 12,
+                                  fontWeight: 600,
+                                  color: "#dc2626",
+                                  background: "#fef2f2",
+                                  border: "1px solid #fecaca",
+                                  borderRadius: 6,
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 4,
+                                  cursor: "pointer",
+                                }}
+                                title="Xóa vĩnh viễn tài khoản và toàn bộ dữ liệu (chỉ dùng cho tài khoản rác)"
+                              >
+                                <Trash2 size={13} /> Xóa vĩnh viễn
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ) : (
+        <>
         {/* Filter Bar */}
         <div className="glass-card" style={{ padding: "16px 20px", marginBottom: 18 }}>
           <div style={{
@@ -467,7 +667,7 @@ export function StaffManagementPage({ onNavigateToCompetency }) {
           {(searchTerm || filterRole || filterStatus) && (
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 12, paddingTop: 10, borderTop: "1px dashed var(--border)", fontSize: 13 }}>
               <span style={{ color: "var(--text-muted)" }}>
-                Tìm thấy <strong>{filteredUsers.length}</strong> / {users.length} tài khoản phù hợp
+                Tìm thấy <strong>{filteredUsers.length}</strong> / {activeUsers.length} tài khoản phù hợp
               </span>
               <button
                 onClick={() => {
@@ -637,7 +837,7 @@ export function StaffManagementPage({ onNavigateToCompetency }) {
                                     alignItems: "center",
                                     gap: 4
                                   }}
-                                  title={`Xóa vĩnh viễn nhân sự ${u.full_name}`}
+                                  title={`Xóa tài khoản ${u.full_name} (giữ lại toàn bộ điểm CP & nhiệm vụ)`}
                                 >
                                   <Trash2 size={13} /> Xóa
                                 </button>
@@ -653,6 +853,8 @@ export function StaffManagementPage({ onNavigateToCompetency }) {
             </table>
           </div>
         </div>
+        </>
+        )}
       </div>
 
       {/* MODAL 1: CẤP TÀI KHOẢN MỚI (DYNAMIC ROLES & DEPTS)       */}
@@ -1046,7 +1248,7 @@ export function StaffManagementPage({ onNavigateToCompetency }) {
                       🗑️ Vùng nguy hiểm: Xóa tài khoản
                     </div>
                     <div style={{ fontSize: 11, color: "#b91c1c" }}>
-                      Xóa vĩnh viễn tài khoản @{editUser.username} và toàn bộ dữ liệu ca trực liên quan.
+                      Ngưng đăng nhập & ẩn tài khoản @{editUser.username} (giữ nguyên toàn bộ điểm CP, nhiệm vụ & lịch sử để khôi phục khi cần).
                     </div>
                   </div>
                   <button
@@ -1125,7 +1327,7 @@ export function StaffManagementPage({ onNavigateToCompetency }) {
                     Xóa Tài Khoản Nhân Sự
                   </h3>
                   <p style={{ margin: 0, fontSize: 12, color: "var(--text-muted)" }}>
-                    Tính năng quản trị: Xóa nhân sự vĩnh viễn khỏi hệ thống
+                    Ẩn tài khoản & bảo toàn 100% dữ liệu (có thể khôi phục)
                   </p>
                 </div>
               </div>
@@ -1137,14 +1339,14 @@ export function StaffManagementPage({ onNavigateToCompetency }) {
             <div style={{
               padding: "12px 14px",
               borderRadius: 8,
-              background: "#fff1f2",
-              border: "1px solid #fecaca",
+              background: "#fffbeb",
+              border: "1px solid #fde68a",
               fontSize: 12,
-              color: "#991b1b",
+              color: "#92400e",
               marginBottom: 18,
               lineHeight: 1.5,
             }}>
-              ⚠️ <strong>Cảnh báo quan trọng:</strong> Hành động này sẽ <strong>xóa vĩnh viễn</strong> tài khoản nhân sự được chọn khỏi hệ thống. Toàn bộ lịch trực, lịch học, điểm năng lực và các phân công liên quan sẽ được xóa hoặc chuyển giao cho Quản trị viên.
+              💾 <strong>An toàn dữ liệu:</strong> Tài khoản bị xóa sẽ ngưng đăng nhập và biến mất khỏi danh sách hiện hành (tạm khóa thẻ từ nếu có), nhưng <strong>toàn bộ điểm CP, nhiệm vụ, đánh giá và lịch sử ca vẫn được giữ nguyên</strong> để khôi phục lại bất cứ lúc nào trong mục <em>Tài khoản đã xóa</em>.
             </div>
 
             <div className="form-group" style={{ marginBottom: 16 }}>
@@ -1155,8 +1357,8 @@ export function StaffManagementPage({ onNavigateToCompetency }) {
                 onChange={(e) => setDeleteTargetUserId(e.target.value)}
                 style={{ height: 42, fontSize: 13 }}
               >
-                <option value="">-- Chọn nhân sự từ danh sách ({users.filter((u) => Number(u.id) !== Number(user?.id) && u.username !== "admin" && Number(u.id) !== 1).length} người) --</option>
-                {users
+                <option value="">-- Chọn nhân sự từ danh sách ({activeUsers.filter((u) => Number(u.id) !== Number(user?.id) && u.username !== "admin" && Number(u.id) !== 1).length} người) --</option>
+                {activeUsers
                   .filter((u) => Number(u.id) !== Number(user?.id) && u.username !== "admin" && Number(u.id) !== 1)
                   .map((u) => {
                     const roleName = roleMap[u.role]?.display_name || u.role;
@@ -1171,7 +1373,7 @@ export function StaffManagementPage({ onNavigateToCompetency }) {
 
             {/* Selected User Preview Card */}
             {(() => {
-              const selectedU = users.find((u) => String(u.id) === String(deleteTargetUserId));
+              const selectedU = activeUsers.find((u) => String(u.id) === String(deleteTargetUserId));
               if (!selectedU) return null;
               const roleObj = roleMap[selectedU.role] || { display_name: selectedU.role, color: "#64748b" };
               return (
@@ -1246,7 +1448,7 @@ export function StaffManagementPage({ onNavigateToCompetency }) {
               <button
                 type="button"
                 onClick={() => {
-                  const target = users.find((u) => String(u.id) === String(deleteTargetUserId));
+                  const target = activeUsers.find((u) => String(u.id) === String(deleteTargetUserId));
                   if (!target) {
                     showToastMsg("Vui lòng chọn nhân sự cần xóa!", "danger");
                     return;
@@ -1270,7 +1472,7 @@ export function StaffManagementPage({ onNavigateToCompetency }) {
                 }}
               >
                 <Trash2 size={15} />
-                <span>{deleteSubmitting ? "Đang xóa..." : "Xác Nhận Xóa Vĩnh Viễn"}</span>
+                <span>{deleteSubmitting ? "Đang xử lý..." : "Xác Nhận Xóa Tài Khoản"}</span>
               </button>
             </div>
           </div>

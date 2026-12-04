@@ -398,6 +398,7 @@ public static class Database
             ");
 
             // Backward compatibility and robust schema evolution for both PostgreSQL and SQLite
+            EnsureColumn(conn, "users", "deleted_at", "TIMESTAMP");
             EnsureColumn(conn, "door_access_logs", "card_uid", "TEXT");
             EnsureColumn(conn, "door_access_logs", "card_holder", "TEXT");
             EnsureColumn(conn, "door_cards", "card_type", "TEXT DEFAULT 'staff'"); // [ESP-LOCK] staff | guard | guest

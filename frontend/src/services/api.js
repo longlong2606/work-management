@@ -89,7 +89,7 @@ export const api = {
     }),
 
   // Users
-  getUsers: () => request(`/users?_t=${Date.now()}`),
+  getUsers: (includeDeleted = false) => request(`/users?${includeDeleted ? "include_deleted=true&" : ""}_t=${Date.now()}`),
   createUser: (userData) =>
     request("/users", {
       method: "POST",
@@ -105,9 +105,13 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(userData),
     }),
-  deleteUser: (userId) =>
-    request(`/users/${userId}`, {
+  deleteUser: (userId, permanent = false) =>
+    request(`/users/${userId}${permanent ? "?permanent=true" : ""}`, {
       method: "DELETE",
+    }),
+  restoreUser: (userId) =>
+    request(`/users/${userId}/restore`, {
+      method: "POST",
     }),
 
   // Roles Management
