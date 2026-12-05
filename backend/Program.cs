@@ -5104,6 +5104,122 @@ app.MapPost("/api/emails/test-send", (TestEmailRequest req, HttpContext ctx) =>
 // Key mặc định: "09vjh9KZDp5t" (có thể tùy chỉnh động qua system_settings)
 // =========================================================================
 
+int? ResolveShiftIdForTime(System.Data.Common.DbConnection conn, DateTime vnScanDt)
+{
+    var templates = conn.Query("SELECT id, start_time, end_time FROM shift_templates WHERE id > 0 ORDER BY id ASC").ToList();
+    int scanMin = vnScanDt.Hour * 60 + vnScanDt.Minute;
+
+    static bool TryParseMinutes(string? hhmm, out int totalMinutes)
+    {
+        totalMinutes = 0;
+        if (string.IsNullOrWhiteSpace(hhmm)) return false;
+        var parts = hhmm.Trim().Split(':');
+        if (parts.Length < 2) return false;
+        if (!int.TryParse(parts[0], out var h) || !int.TryParse(parts[1], out var m)) return false;
+        totalMinutes = h * 60 + m;
+        return true;
+    }
+
+    // Pass 1: Inside active shift
+    foreach (var t in templates)
+    {
+        if (TryParseMinutes(Convert.ToString(t.start_time), out var startMin) &&
+            TryParseMinutes(Convert.ToString(t.end_time), out var endMin))
+        {
+            if (scanMin >= startMin && scanMin <= endMin)
+                return Convert.ToInt32(t.id);
+        }
+    }
+
+    // Pass 2: Early arrival / inter-shift break (up to 30 min before shift start)
+    foreach (var t in templates)
+    {
+        if (TryParseMinutes(Convert.ToString(t.start_time), out var startMin))
+        {
+            if (scanMin >= startMin - 30 && scanMin < startMin)
+                return Convert.ToInt32(t.id);
+        }
+    }
+
+    return null;
+}
+
+(int? shiftId, string? workDate) AutoCheckInFromDoorCard(
+    System.Data.Common.DbConnection conn,
+    DoorCardDto? cardInfo,
+    string? cardUid,
+    string localNowStr)
+{
+    if (cardInfo == null ||
+        string.Equals(cardUid, "EXIT", StringComparison.OrdinalIgnoreCase) ||
+        cardInfo.card_type is "guard" or "guest")
+    {
+        return (null, null);
+    }
+
+    if (!DateTime.TryParseExact(
+            localNowStr,
+            "yyyy-MM-dd HH:mm:ss",
+            System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.None,
+            out var scanDt))
+    {
+        scanDt = DateTime.UtcNow.AddHours(7);
+    }
+
+    long? attendanceUserId = cardInfo.user_id;
+    if (attendanceUserId.HasValue)
+    {
+        attendanceUserId = conn.QueryFirstOrDefault<long?>(
+            "SELECT id FROM users WHERE id = @uid AND (status IS NULL OR status != 'deleted')",
+            new { uid = attendanceUserId.Value });
+    }
+    else if (!string.IsNullOrWhiteSpace(cardInfo.card_holder))
+    {
+        attendanceUserId = conn.QueryFirstOrDefault<long?>(
+            @"SELECT id FROM users
+              WHERE (status IS NULL OR status != 'deleted')
+                AND (LOWER(TRIM(full_name)) = LOWER(TRIM(@h)) OR LOWER(TRIM(username)) = LOWER(TRIM(@h)))
+              LIMIT 1",
+            new { h = cardInfo.card_holder });
+    }
+
+    if (!attendanceUserId.HasValue) return (null, null);
+
+    var shiftId = ResolveShiftIdForTime(conn, scanDt);
+    if (!shiftId.HasValue) return (null, null);
+
+    var workDate = scanDt.ToString("yyyy-MM-dd");
+    EnsureWeeklySchedule(conn, workDate, workDate);
+
+    var reg = conn.QueryFirstOrDefault(
+        "SELECT id, attendance_status FROM shift_registrations WHERE user_id = @uid AND shift_id = @sid AND work_date = @wdate",
+        new { uid = attendanceUserId.Value, sid = shiftId.Value, wdate = workDate });
+
+    var noteText = $"Điểm danh tự động qua thẻ RFID ({scanDt:HH:mm})";
+    if (reg == null)
+    {
+        conn.Execute(@"
+            INSERT INTO shift_registrations (user_id, shift_id, work_date, attendance_status, status, note)
+            VALUES (@uid, @sid, @wdate, 'present', 'confirmed', @note)",
+            new { uid = attendanceUserId.Value, sid = shiftId.Value, wdate = workDate, note = noteText });
+    }
+    else if (!string.Equals(Convert.ToString(reg.attendance_status), "present", StringComparison.OrdinalIgnoreCase))
+    {
+        conn.Execute(@"
+            UPDATE shift_registrations
+            SET attendance_status = 'present',
+                absence_reason = NULL,
+                absence_approved_by = NULL,
+                absence_approved_at = NULL,
+                note = @note
+            WHERE id = @id",
+            new { id = Convert.ToInt64(reg.id), note = noteText });
+    }
+
+    return (shiftId.Value, workDate);
+}
+
 async Task<IResult> ProcessDoorLock(HttpContext ctx)
 {
     string? key = ctx.Request.Query["key"].FirstOrDefault() 
@@ -5293,6 +5409,9 @@ async Task<IResult> ProcessDoorLock(HttpContext ctx)
     if (long.TryParse(timestamp, out var devTs) && devTs > 1704067200 && devTs < nowUnix + 300)
         localNow = DateTimeOffset.FromUnixTimeSeconds(devTs).UtcDateTime.AddHours(7).ToString("yyyy-MM-dd HH:mm:ss");
 
+    int? checkedInShiftId = null;
+    string? checkedInWorkDate = null;
+
     // Ghi nhật ký lịch sử mở cửa vào database (dùng giờ Việt Nam UTC+7)
     try
     {
@@ -5322,6 +5441,15 @@ async Task<IResult> ProcessDoorLock(HttpContext ctx)
                 ip = clientIp,
                 ca = caVal
             });
+
+        if (isGranted)
+        {
+            try
+            {
+                (checkedInShiftId, checkedInWorkDate) = AutoCheckInFromDoorCard(conn, cardInfo, card_uid, localNow);
+            }
+            catch { }
+        }
     }
     catch { }
 
@@ -5345,7 +5473,10 @@ async Task<IResult> ProcessDoorLock(HttpContext ctx)
             timestamp = timestamp ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(),
             relay = 1,
             duration_seconds = relaySeconds,
-            server_time = serverTime
+            server_time = serverTime,
+            attendance_checked_in = checkedInShiftId.HasValue,
+            attendance_shift_id = checkedInShiftId,
+            attendance_work_date = checkedInWorkDate
         });
     }
     else

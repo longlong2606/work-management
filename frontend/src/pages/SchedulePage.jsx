@@ -345,7 +345,7 @@ export function SchedulePage() {
 
   const totalMembers = allMembers.length;
 
-  const fetchSchedule = useCallback(async () => {
+  const fetchSchedule = useCallback(async (silent = false) => {
     try {
       // Luôn tải đầy đủ lịch cả tuần (T2 - T7) để đảm bảo số liệu KPI và lịch tuần luôn chính xác, không bị cắt vụn khi xem theo ngày
       const days = getDaysOfWeek(mondayDate);
@@ -364,7 +364,9 @@ export function SchedulePage() {
         fetchPendingRequests();
       }
     } catch (err) {
-      showToast("Lỗi khi tải dữ liệu: " + (err.message || ""), "danger");
+      if (!silent) {
+        showToast("Lỗi khi tải dữ liệu: " + (err.message || ""), "danger");
+      }
     }
   }, [mondayDate, isAdmin, fetchPendingRequests, showToast]);
 
@@ -372,13 +374,21 @@ export function SchedulePage() {
     fetchSchedule();
   }, [fetchSchedule]);
 
-  // Tự động đồng bộ lịch mới nhất khi người dùng chuyển lại tab mà không cần reload
+  // Tự động đồng bộ lịch mới nhất khi người dùng chuyển lại tab hoặc định kỳ 10s (cập nhật quẹt thẻ RFID)
   useEffect(() => {
     const handleFocus = () => {
-      fetchSchedule();
+      fetchSchedule(true);
     };
     window.addEventListener("focus", handleFocus);
-    return () => window.removeEventListener("focus", handleFocus);
+    const pollTimer = setInterval(() => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        fetchSchedule(true);
+      }
+    }, 10000);
+    return () => {
+      window.removeEventListener("focus", handleFocus);
+      clearInterval(pollTimer);
+    };
   }, [fetchSchedule]);
 
   // Open Roster Modal (All Members)

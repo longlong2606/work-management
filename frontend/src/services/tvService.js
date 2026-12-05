@@ -103,7 +103,7 @@ export const MOCK_FALLBACK = {
 export async function fetchTvSchedule(dateStr) {
   try {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 4000); // 4s timeout
+    const timeoutId = setTimeout(() => controller.abort(), 8000); // 8s timeout
 
     const params = new URLSearchParams();
     if (dateStr) params.set("date", dateStr);

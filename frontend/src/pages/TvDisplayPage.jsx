@@ -15,6 +15,14 @@ function formatLocalDate(d) {
   return `${year}-${month}-${day}`;
 }
 
+function parseServerLocalDateTime(serverTimeStr) {
+  if (!serverTimeStr || typeof serverTimeStr !== "string") return null;
+  const match = serverTimeStr.trim().match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})/);
+  if (!match) return null;
+  const [, y, m, d, hh, mm, ss] = match;
+  return new Date(Number(y), Number(m) - 1, Number(d), Number(hh), Number(mm), Number(ss));
+}
+
 export function TvDisplayPage({ onNavigateToManagement }) {
   const [currentTime, setCurrentTime] = useState(new Date());
   const [currentDateKey, setCurrentDateKey] = useState(() => formatLocalDate(new Date()));
@@ -31,13 +39,30 @@ export function TvDisplayPage({ onNavigateToManagement }) {
   const [isIdle, setIsIdle] = useState(false);
 
   const idleTimerRef = useRef(null);
+  const serverOffsetRef = useRef(0);
+  const lastServerDateRef = useRef(currentDateKey);
   const EVENTS_PER_PAGE = 4; //  sự kiện mỗi trang bên cột trái TV
 
-  // 1. Tải dữ liệu từ backend hoặc mock
-  const loadData = async (dateStr) => {
+  // 1. Tải dữ liệu từ backend theo giờ server (UTC+7)
+  const loadData = async () => {
     try {
-      const data = await fetchTvSchedule(dateStr);
-      setScheduleData(data);
+      const data = await fetchTvSchedule();
+      if (data.isLive) {
+        const parsedServerTime = parseServerLocalDateTime(data.server_time);
+        if (parsedServerTime && !Number.isNaN(parsedServerTime.getTime())) {
+          serverOffsetRef.current = parsedServerTime.getTime() - Date.now();
+          setCurrentTime(parsedServerTime);
+        }
+        if (data.date && data.date !== lastServerDateRef.current) {
+          console.log(`[TV Display] 📅 Đồng bộ ngày theo server (UTC+7): ${data.date}`);
+          lastServerDateRef.current = data.date;
+          setCurrentDateKey(data.date);
+          setEventPageIndex(0);
+        }
+        setScheduleData(data);
+      } else {
+        setScheduleData((prev) => (prev.isLive ? prev : data));
+      }
     } catch (err) {
       console.error(err);
     } finally {
@@ -47,33 +72,33 @@ export function TvDisplayPage({ onNavigateToManagement }) {
 
   // 2. Chạy đồng hồ thời gian thực & Tự động sang ngày mới lúc 00:00
   useEffect(() => {
-    loadData(currentDateKey);
+    loadData();
 
     const clockTimer = setInterval(() => {
-      const now = new Date();
+      const now = new Date(Date.now() + serverOffsetRef.current);
       setCurrentTime(now);
 
       const todayStr = formatLocalDate(now);
       // Khi bước qua nửa đêm (00:00:00)
-      if (todayStr !== currentDateKey) {
+      if (todayStr !== lastServerDateRef.current) {
         console.log(`[TV Display] 🌙 Đã qua 00:00, chuyển sang ngày mới: ${todayStr}`);
+        lastServerDateRef.current = todayStr;
         setCurrentDateKey(todayStr);
         setEventPageIndex(0);
-        loadData(todayStr);
+        loadData();
       }
     }, 1000);
 
     // Tự động Polling làm mới dữ liệu ngầm mỗi 5 giây (Realtime sync)
     const pollTimer = setInterval(() => {
-      const todayStr = formatLocalDate(new Date());
-      loadData(todayStr);
+      loadData();
     }, 5000);
 
     return () => {
       clearInterval(clockTimer);
       clearInterval(pollTimer);
     };
-  }, [currentDateKey]);
+  }, []);
 
   // 3. Gom nhóm các sự kiện trùng nhau (khi người dùng chọn áp dụng cho 1, 2 hoặc nhiều ca cùng lúc)
   const groupedEvents = React.useMemo(() => {
@@ -369,7 +394,7 @@ export function TvDisplayPage({ onNavigateToManagement }) {
 
           <div style={{ display: "flex", gap: 6 }}>
             <button
-              onClick={() => loadData(currentDateKey)}
+              onClick={() => loadData()}
               title="Đồng bộ dữ liệu"
               style={{
                 padding: "8px 12px",
@@ -926,11 +951,23 @@ export function TvDisplayPage({ onNavigateToManagement }) {
               const isCurrent = status === "current";
               const isPast = status === "past";
 
-              // Danh sách thành viên trong ca hôm nay
-              const shiftMembers = scheduleData.registrations.filter(
-                (r) => r.shift_id === shift.id || r.shiftId === shift.id
-              );
-              const presentCount = shiftMembers.filter((m) => m.attendance_status === "present").length;
+              // Danh sách thành viên trong ca hôm nay (ưu tiên hiển thị người đã Có mặt lên đầu)
+              const normalizeAtt = (m) => String(m.attendance_status || "").trim().toLowerCase();
+              const attRank = (m) => {
+                const s = normalizeAtt(m);
+                return s === "present" ? 0 : s === "absent" ? 1 : 2;
+              };
+              const shiftMembers = scheduleData.registrations
+                .filter((r) => Number(r.shift_id ?? r.shiftId) === Number(shift.id))
+                .sort((a, b) => {
+                  const diff = attRank(a) - attRank(b);
+                  if (diff !== 0) return diff;
+                  return String(a.full_name || a.username || "").localeCompare(
+                    String(b.full_name || b.username || ""),
+                    "vi"
+                  );
+                });
+              const presentCount = shiftMembers.filter((m) => normalizeAtt(m) === "present").length;
               const totalCount = shiftMembers.length || totalAssignedStaff || 21;
 
               // Danh sách sự kiện riêng của ca này
@@ -1114,8 +1151,9 @@ export function TvDisplayPage({ onNavigateToManagement }) {
                         }}
                       >
                         {shiftMembers.map((m, idx) => {
-                          const isPresent = m.attendance_status === "present";
-                          const isAbsent = m.attendance_status === "absent";
+                          const attStatus = String(m.attendance_status || "").trim().toLowerCase();
+                          const isPresent = attStatus === "present";
+                          const isAbsent = attStatus === "absent";
                           const cardBg = isPresent ? "#f0fdf4" : isAbsent ? "#fee2e2" : "#f8fafc";
                           const cardBorder = isPresent ? "1.5px solid #86efac" : isAbsent ? "1.5px solid #fca5a5" : "1px solid #e2e8f0";
                           const cardColor = isPresent ? "#15803d" : isAbsent ? "#b91c1c" : "#64748b";
@@ -1227,7 +1265,20 @@ export function TvDisplayPage({ onNavigateToManagement }) {
         <RosterDetailModal
           shift={selectedShiftForModal}
           dateStr={dateFormatted}
-          members={scheduleData.registrations.filter((r) => r.shift_id === selectedShiftForModal.id)}
+          members={scheduleData.registrations
+            .filter((r) => Number(r.shift_id ?? r.shiftId) === Number(selectedShiftForModal.id))
+            .sort((a, b) => {
+              const rank = (m) => {
+                const s = String(m.attendance_status || "").trim().toLowerCase();
+                return s === "present" ? 0 : s === "absent" ? 1 : 2;
+              };
+              const diff = rank(a) - rank(b);
+              if (diff !== 0) return diff;
+              return String(a.full_name || a.username || "").localeCompare(
+                String(b.full_name || b.username || ""),
+                "vi"
+              );
+            })}
           events={scheduleData.events.filter((e) => e.shift_id === selectedShiftForModal.id)}
           onClose={() => setSelectedShiftForModal(null)}
         />
