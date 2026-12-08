@@ -252,6 +252,19 @@ public static class Database
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS subtask_comments (
+                id {pk},
+                subtask_id INTEGER NOT NULL,
+                task_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (subtask_id) REFERENCES subtasks(id) ON DELETE CASCADE,
+                FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_subtask_comments_subtask ON subtask_comments (subtask_id);
+
             CREATE TABLE IF NOT EXISTS cp_transactions (
                 id {pk},
                 user_id INTEGER NOT NULL,
@@ -322,9 +335,15 @@ public static class Database
                 id {pk},
                 shift_id INTEGER NOT NULL,
                 work_date TEXT,
+                end_date TEXT,
+                duration_type TEXT DEFAULT 'day',
                 title TEXT NOT NULL,
                 description TEXT,
                 event_type TEXT DEFAULT 'general',
+                recurring_group_id TEXT,
+                repeat_type TEXT DEFAULT 'none',
+                repeat_rule TEXT,
+                repeat_end_date TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (shift_id) REFERENCES shift_templates(id)
             );
@@ -399,6 +418,13 @@ public static class Database
             EnsureColumn(conn, "shift_notes", "status", "TEXT DEFAULT 'pending'");
             EnsureColumn(conn, "shift_notes", "note_type", "TEXT DEFAULT 'adjusted_hours'");
 
+            EnsureColumn(conn, "shift_events", "recurring_group_id", "TEXT");
+            EnsureColumn(conn, "shift_events", "repeat_type", "TEXT DEFAULT 'none'");
+            EnsureColumn(conn, "shift_events", "repeat_rule", "TEXT");
+            EnsureColumn(conn, "shift_events", "repeat_end_date", "TEXT");
+            EnsureColumn(conn, "shift_events", "end_date", "TEXT");
+            EnsureColumn(conn, "shift_events", "duration_type", "TEXT DEFAULT 'day'");
+
             EnsureColumn(conn, "roles", "can_manage_schedule", "INTEGER DEFAULT 0");
             EnsureColumn(conn, "roles", "can_manage_tasks", "INTEGER DEFAULT 0");
             EnsureColumn(conn, "roles", "can_manage_staff", "INTEGER DEFAULT 0");
@@ -458,6 +484,14 @@ public static class Database
                 CREATE INDEX IF NOT EXISTS idx_cp_transactions_user ON cp_transactions (user_id);
                 CREATE INDEX IF NOT EXISTS idx_cp_transactions_subtask ON cp_transactions (subtask_id);
                 ");
+
+                if (IsPostgres)
+                {
+                    conn.Execute(@"
+                        ALTER TABLE cp_transactions DROP CONSTRAINT IF EXISTS cp_transactions_user_id_subtask_id_key;
+                        ALTER TABLE cp_transactions ALTER COLUMN subtask_id DROP NOT NULL;
+                    ");
+                }
             }
             catch { }
 
@@ -696,7 +730,7 @@ public static class Database
                 max_id bigint;
             BEGIN
                 FOR tbl IN SELECT unnest(ARRAY[
-                    'users', 'tasks', 'subtasks', 'cp_transactions', 
+                    'users', 'tasks', 'subtasks', 'subtask_comments', 'cp_transactions', 
                     'shift_registrations', 'shift_history', 'shift_notes', 
                     'class_schedules', 'feedbacks', 'notifications', 
                     'email_logs', 'shift_events', 'departments', 'door_access_logs', 'door_cards'

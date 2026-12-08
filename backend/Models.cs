@@ -85,9 +85,15 @@ public class ShiftEventEntity
     public long id { get; set; }
     public int? shift_id { get; set; }
     public string? work_date { get; set; }
+    public string? end_date { get; set; }
+    public string duration_type { get; set; } = "day";
     public string title { get; set; } = "";
     public string? description { get; set; }
     public string event_type { get; set; } = "general";
+    public string? recurring_group_id { get; set; }
+    public string repeat_type { get; set; } = "none";
+    public string? repeat_rule { get; set; }
+    public string? repeat_end_date { get; set; }
     public string created_at { get; set; } = "";
 }
 
@@ -96,8 +102,14 @@ public record CreateShiftEventRequest(
     string title,
     string? description,
     string? work_date = null,
+    string? end_date = null,
+    string? duration_type = "day",
     string? event_type = "general",
-    List<int>? shift_ids = null
+    List<int>? shift_ids = null,
+    string? repeat_type = "none",
+    List<int>? repeat_days_of_week = null,
+    int? repeat_count = null,
+    string? repeat_end_date = null
 );
 
 public record UpdateAttendanceRequest(string attendance_status);
@@ -130,6 +142,7 @@ public record ResetPasswordRequest(string new_password);
 public record UpdateUserRequest(string full_name, string email, string? phone, string? department, string role, string status);
 public record UpdateProfileRequest(string full_name, string email, string? phone);
 public record ForgotPasswordRequest(string identifier);
+public record AddSubtaskCommentRequest(string content);
 
 public record ClassScheduleItem(
     long? id,

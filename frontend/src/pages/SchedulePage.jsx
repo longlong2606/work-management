@@ -76,6 +76,29 @@ function getDaysOfWeek(mondayStr) {
   return days;
 }
 
+// Kiểm tra sự kiện có diễn ra vào ngày dateStr hay không (1 ngày, trong 1 tuần, cả tháng)
+function isEventActiveOnDate(e, dateStr) {
+  if (!e) return false;
+  if (!e.work_date) return true;
+  if (e.end_date) {
+    return e.work_date <= dateStr && dateStr <= e.end_date;
+  }
+  return e.work_date === dateStr;
+}
+
+// Kiểm tra sự kiện có hoạt động trong tuần đang xem hay không
+function isEventActiveInWeek(e, weekDays) {
+  if (!e) return false;
+  if (!e.work_date) return true;
+  if (!weekDays || weekDays.length === 0) return true;
+  const startWeek = weekDays[0].dateStr;
+  const endWeek = weekDays[weekDays.length - 1].dateStr;
+  if (e.end_date) {
+    return e.work_date <= endWeek && e.end_date >= startWeek;
+  }
+  return weekDays.some((d) => d.dateStr === e.work_date);
+}
+
 export function SchedulePage() {
   const { user, canManageSchedule, isLeader, isManager } = useAuth();
   const { fetchUnreadCount } = useNotifications();
@@ -218,9 +241,12 @@ export function SchedulePage() {
     selected_shifts: [0], // [0] = cả ngày, hoặc [1, 2, 3], hoặc [7, 8]...
     shift_id: 0,
     work_date: "",
+    end_date: "",
+    duration_type: "day", // "day" (1 ngày) | "week" (Trong 1 tuần) | "month" (Cả tháng) | "custom" (Khoảng ngày)
     title: "",
     description: "",
     event_type: "meeting",
+    all_shifts: true,
   });
 
   // Cancel Request Modal
@@ -637,23 +663,46 @@ export function SchedulePage() {
     });
   };
 
-  // Open Create Event Modal (Hỗ trợ cả ngày hoặc theo nhiều ca)
+  // Open Create Event Modal (Hỗ trợ cả ngày, 1 ngày, trong 1 tuần hoặc cả tháng)
   const openCreateEventModal = (shiftId = 0, workDate = "") => {
     const todayStr = formatLocalDate(new Date());
     const initialDate = workDate || todayStr;
-    const initialShifts = (shiftId !== undefined && shiftId !== null && Number(shiftId) > 0)
-      ? [Number(shiftId)]
-      : [0];
+    const isAll = shiftId === undefined || shiftId === null || Number(shiftId) === 0;
+    const initialShifts = isAll ? [0] : [Number(shiftId)];
 
     setCreateEventModal({
       open: true,
       selected_shifts: initialShifts,
       shift_id: initialShifts[0],
       work_date: initialDate,
+      end_date: initialDate,
+      duration_type: "day",
       title: "",
       description: "",
       event_type: "meeting",
+      all_shifts: isAll,
     });
+  };
+
+  // Helper tính chuỗi xem trước thời lượng diễn ra của sự kiện (1 ngày, trong 1 tuần, cả tháng)
+  const getDurationEventPreview = (modal) => {
+    if (!modal.work_date) return null;
+    const start = modal.work_date;
+    const end = modal.end_date || start;
+    if (start === end) {
+      return `📌 Diễn ra vào ngày ${start} (1 ngày duy nhất)`;
+    }
+    const d1 = parseLocalDate(start);
+    const d2 = parseLocalDate(end);
+    const diff = Math.max(1, Math.round((d2 - d1) / (1000 * 60 * 60 * 24)) + 1);
+
+    if (modal.duration_type === "week" || diff === 7) {
+      return `🗓️ Tổ chức trong 1 tuần: Từ ${start} đến ${end} (7 ngày)`;
+    }
+    if (modal.duration_type === "month") {
+      return `📅 Tổ chức cả tháng: Từ ${start} đến ${end} (${diff} ngày)`;
+    }
+    return `⏳ Diễn ra trong ${diff} ngày: Từ ${start} đến ${end}`;
   };
 
   // Toggle shift selection for event modal
@@ -661,10 +710,10 @@ export function SchedulePage() {
     setCreateEventModal((prev) => {
       let current = [...(prev.selected_shifts || [])];
       if (sId === 0) {
-        return { ...prev, selected_shifts: [0], shift_id: 0 };
+        return { ...prev, selected_shifts: [0], shift_id: 0, all_shifts: true };
       }
       if (current.includes(0)) {
-        return { ...prev, selected_shifts: [sId], shift_id: sId };
+        return { ...prev, selected_shifts: [sId], shift_id: sId, all_shifts: false };
       }
       if (current.includes(sId)) {
         const next = current.filter((id) => id !== sId);
@@ -672,10 +721,11 @@ export function SchedulePage() {
           ...prev,
           selected_shifts: next.length > 0 ? next : [],
           shift_id: next.length > 0 ? next[0] : 0,
+          all_shifts: false,
         };
       } else {
         const next = [...current, sId].sort((a, b) => a - b);
-        return { ...prev, selected_shifts: next, shift_id: next[0] };
+        return { ...prev, selected_shifts: next, shift_id: next[0], all_shifts: false };
       }
     });
   };
@@ -685,52 +735,84 @@ export function SchedulePage() {
       ...prev,
       selected_shifts: presetShifts,
       shift_id: presetShifts[0] || 0,
+      all_shifts: false,
     }));
   };
 
-  // Handle Create Event Submit (Hỗ trợ tạo nhiều ca cùng lúc hoặc Cả ngày)
+  // Handle Create Event Submit (Hỗ trợ 1 ngày, trong 1 tuần, hoặc cả tháng theo chuẩn iPhone Calendar)
   const handleCreateEventSubmit = async (e) => {
     e.preventDefault();
     if (!createEventModal.title.trim()) {
-      showToast("Vui lòng nhập tên sự kiện!", "danger");
+      showToast("Vui lòng nhập tiêu đề sự kiện!", "danger");
       return;
     }
 
-    const shifts = (createEventModal.selected_shifts && createEventModal.selected_shifts.length > 0)
+    const shifts = createEventModal.all_shifts
+      ? [0]
+      : (createEventModal.selected_shifts && createEventModal.selected_shifts.length > 0)
       ? createEventModal.selected_shifts
-      : (createEventModal.shift_id !== undefined ? [createEventModal.shift_id] : [0]);
+      : [0];
 
-    if (!shifts || shifts.length === 0) {
-      showToast("Vui lòng chọn ít nhất một ca làm việc hoặc chọn Cả ngày!", "danger");
-      return;
+    let start = createEventModal.work_date || formatLocalDate(new Date());
+    let end = createEventModal.end_date || start;
+
+    if (end < start) {
+      const tmp = start;
+      start = end;
+      end = tmp;
+    }
+
+    let durationType = "day";
+    if (start !== end) {
+      const mon = formatLocalDate(getMonday(start));
+      const sunObj = parseLocalDate(mon);
+      sunObj.setDate(sunObj.getDate() + 6);
+      const sun = formatLocalDate(sunObj);
+
+      const d = parseLocalDate(start);
+      const y = d.getFullYear();
+      const m = d.getMonth() + 1;
+      const lastDay = new Date(y, m, 0).getDate();
+      const mStart = `${y}-${String(m).padStart(2, "0")}-01`;
+      const mEnd = `${y}-${String(m).padStart(2, "0")}-${String(lastDay).padStart(2, "0")}`;
+
+      if (start === mon && end === sun) {
+        durationType = "week";
+      } else if (start === mStart && end === mEnd) {
+        durationType = "month";
+      } else {
+        durationType = "custom";
+      }
+    } else {
+      durationType = "day";
+      end = null;
     }
 
     try {
-      await api.createShiftEvent({
+      const res = await api.createShiftEvent({
         shift_id: shifts.includes(0) ? 0 : shifts[0],
         shift_ids: shifts.includes(0) ? [0] : shifts,
-        work_date: createEventModal.work_date || null,
+        work_date: start,
+        end_date: end,
+        duration_type: durationType,
         title: createEventModal.title.trim(),
         description: createEventModal.description?.trim() || "",
         event_type: createEventModal.event_type || "general",
       });
 
-      showToast(
-        shifts.includes(0)
-          ? "Thêm sự kiện cả ngày thành công!"
-          : shifts.length === 1
-            ? `Thêm sự kiện cho Ca ${shifts[0]} thành công!`
-            : `Thêm sự kiện thành công cho ${shifts.length} ca (${shifts.map((id) => `Ca ${id}`).join(", ")})!`
-      );
+      showToast(res?.message || "Đã thêm sự kiện thành công!");
 
       setCreateEventModal({
         open: false,
         selected_shifts: [0],
         shift_id: 0,
         work_date: "",
+        end_date: "",
+        duration_type: "day",
         title: "",
         description: "",
         event_type: "meeting",
+        all_shifts: true,
       });
       fetchEvents();
       if (eventModal.open) {
@@ -741,12 +823,24 @@ export function SchedulePage() {
     }
   };
 
-  // Handle Delete Event
-  const handleDeleteEvent = async (eventId) => {
-    if (!window.confirm("Bạn có chắc chắn muốn xóa sự kiện này?")) return;
+  // Handle Delete Event (Xóa sự kiện 1 ngày, trong 1 tuần, hoặc cả tháng)
+  const handleDeleteEvent = async (evOrId) => {
+    const eventObj = typeof evOrId === "object" ? evOrId : events.find((e) => e.id === evOrId);
+    const eventId = typeof evOrId === "object" ? evOrId.id : evOrId;
+
+    const label = eventObj?.duration_type === "month"
+      ? "sự kiện cả tháng"
+      : eventObj?.duration_type === "week"
+      ? "sự kiện trong 1 tuần"
+      : "sự kiện";
+
+    if (!window.confirm(`Bạn có chắc chắn muốn xóa ${label} "${eventObj?.title || ''}"?`)) {
+      return;
+    }
+
     try {
-      await api.deleteShiftEvent(eventId);
-      showToast("Đã xóa sự kiện thành công!");
+      const res = await api.deleteShiftEvent(eventId, false);
+      showToast(res?.message || "Đã xóa sự kiện thành công!");
       setEvents((prev) => prev.filter((ev) => ev.id !== eventId));
       if (eventModal.open) {
         setEventModal((prev) => ({
@@ -1071,11 +1165,20 @@ export function SchedulePage() {
 
   const totalHours = myActualAssignedHours;
 
-  // Lọc sự kiện theo tuần hiện tại đang xem
+  // Lọc sự kiện theo tuần hiện tại đang xem (hỗ trợ sự kiện 1 ngày, trong 1 tuần, hoặc cả tháng)
   const weekEvents = useMemo(() => {
-    const weekDateStrs = weekDays.map((d) => d.dateStr);
-    return events.filter((e) => !e.work_date || weekDateStrs.includes(e.work_date));
+    return events.filter((e) => isEventActiveInWeek(e, weekDays));
   }, [events, weekDays]);
+
+  // Các sự kiện tổ chức theo tuần hoặc cả tháng đang hoạt động trong tuần đang xem
+  const longEventsInWeek = useMemo(() => {
+    return weekEvents.filter((e) => e.duration_type === "week" || e.duration_type === "month" || (e.end_date && e.end_date !== e.work_date));
+  }, [weekEvents]);
+
+  // Tất cả các sự kiện kéo dài (trong 1 tuần, cả tháng, khoảng ngày)
+  const multiDayEvents = useMemo(() => {
+    return events.filter((e) => e.duration_type === "week" || e.duration_type === "month" || (e.end_date && e.end_date !== e.work_date));
+  }, [events]);
 
   const getEventTypeBadge = (type) => {
     switch (type) {
@@ -1210,7 +1313,7 @@ export function SchedulePage() {
               title="Tạo sự kiện chung cho cả ngày hoặc cho ca cụ thể"
             >
               <Plus size={16} style={{ flexShrink: 0 }} />
-              <span>+ Thêm Sự Kiện (Ngày / Ca)</span>
+              <span>Thêm Sự Kiện (Ngày / Ca)</span>
             </button>
           )}
 
@@ -1557,7 +1660,106 @@ export function SchedulePage() {
         </div>
       </div>
 
+      {/* Banner hiển thị sự kiện tổ chức theo tuần hoặc cả tháng đang diễn ra */}
+      {longEventsInWeek.length > 0 && (
+        <div
+          style={{
+            background: "linear-gradient(135deg, #f5f3ff 0%, #eff6ff 100%)",
+            border: "1.5px solid #ddd6fe",
+            borderRadius: 14,
+            padding: "12px 18px",
+            marginBottom: 16,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            boxShadow: "0 2px 8px rgba(124, 58, 237, 0.06)",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", flex: 1 }}>
+            <div
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                background: "linear-gradient(135deg, #7c3aed, #6366f1)",
+                color: "#ffffff",
+                padding: "5px 12px",
+                borderRadius: 8,
+                fontSize: 12,
+                fontWeight: 800,
+                boxShadow: "0 2px 6px rgba(124, 58, 237, 0.25)",
+              }}
+            >
+              <Sparkles size={14} />
+              <span>SỰ KIỆN TUẦN / THÁNG</span>
+            </div>
 
+            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              {longEventsInWeek.map((ev) => {
+                const isMonth = ev.duration_type === "month";
+                return (
+                  <div
+                    key={ev.id}
+                    style={{
+                      background: "#ffffff",
+                      border: isMonth ? "1.5px solid #93c5fd" : "1.5px solid #c4b5fd",
+                      borderRadius: 10,
+                      padding: "6px 12px",
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      boxShadow: "0 1px 3px rgba(0,0,0,0.04)",
+                      transition: "all 0.15s ease",
+                    }}
+                  >
+                    <span
+                      style={{
+                        background: isMonth ? "#eff6ff" : "#f5f3ff",
+                        color: isMonth ? "#1d4ed8" : "#7c3aed",
+                        padding: "2px 6px",
+                        borderRadius: 6,
+                        fontSize: 11,
+                        fontWeight: 800,
+                      }}
+                    >
+                      {isMonth ? "📅 Cả tháng" : "🗓️ Trong 1 tuần"}
+                    </span>
+                    <span style={{ fontSize: 13, fontWeight: 700, color: "#1e293b" }}>
+                      {ev.title}
+                    </span>
+                    <span style={{ fontSize: 11, color: "#64748b" }}>
+                      ({ev.work_date?.slice(5).replace("-", "/")} → {ev.end_date?.slice(5).replace("-", "/")})
+                    </span>
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDeleteEvent(ev);
+                        }}
+                        style={{
+                          background: "transparent",
+                          border: "none",
+                          color: "#ef4444",
+                          cursor: "pointer",
+                          padding: "2px 4px",
+                          marginLeft: 4,
+                          display: "inline-flex",
+                          alignItems: "center",
+                        }}
+                        title="Xóa sự kiện này"
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ================= VIEW 1: LỊCH 1 TUẦN TỔNG THỂ (9 CA MATRIX) ================= */}
       {viewMode === "week" && (
@@ -1807,7 +2009,7 @@ export function SchedulePage() {
                       const eventsInThisSlot = events.filter(
                         (e) =>
                           (!e.shift_id || e.shift_id === 0 || e.shift_id === shift.id) &&
-                          (!e.work_date || e.work_date === day.dateStr)
+                          isEventActiveOnDate(e, day.dateStr)
                       );
 
                       return (
@@ -2165,7 +2367,8 @@ export function SchedulePage() {
               );
               const eventsInShift = events.filter(
                 (e) =>
-                  e.shift_id === shift.id && (!e.work_date || e.work_date === currentDate)
+                  (!e.shift_id || e.shift_id === 0 || e.shift_id === shift.id) &&
+                  isEventActiveOnDate(e, currentDate)
               );
 
               const targetDayReg = activeUserId
@@ -3254,11 +3457,14 @@ export function SchedulePage() {
               background: "#ffffff",
               borderRadius: 20,
               border: "1px solid #e2e8f0",
-              maxWidth: 780,
+              maxWidth: 860,
               width: "100%",
+              maxHeight: "92vh",
+              overflowY: "auto",
               padding: "24px 28px",
               boxShadow: "0 25px 50px -12px rgba(0, 0, 0, 0.25)",
-              animation: "fadeIn 0.2s ease-out",
+              display: "flex",
+              flexDirection: "column",
             }}
             onClick={(e) => e.stopPropagation()}
           >
@@ -3294,11 +3500,12 @@ export function SchedulePage() {
                     Thêm Sự Kiện / Nhiệm Vụ Cho Ca
                   </h3>
                   <p style={{ fontSize: 13, color: "#64748b", margin: "2px 0 0 0" }}>
-                    Gán công việc hoặc ghi chú theo từng ca trực hoặc áp dụng cho cả ngày
+                    Gán công việc 1 ngày, trong 1 tuần hoặc cả tháng cho các ca làm việc
                   </p>
                 </div>
               </div>
               <button
+                type="button"
                 onClick={() => setCreateEventModal((prev) => ({ ...prev, open: false }))}
                 style={{
                   background: "#f1f5f9",
@@ -3319,7 +3526,7 @@ export function SchedulePage() {
             </div>
 
             <form onSubmit={handleCreateEventSubmit}>
-              {/* 2-COLUMN GRID SECTION */}
+              {/* KHỐI 2 CỘT CHUẨN GIAO DIỆN GỐC */}
               <div style={{ display: "grid", gridTemplateColumns: "1.15fr 1fr", gap: 18, marginBottom: 18 }}>
                 {/* CỘT TRÁI: THÔNG TIN SỰ KIỆN */}
                 <div
@@ -3330,7 +3537,7 @@ export function SchedulePage() {
                     padding: "16px 18px",
                     display: "flex",
                     flexDirection: "column",
-                    gap: 14,
+                    gap: 13,
                   }}
                 >
                   <div style={{ fontSize: 12, fontWeight: 700, color: "#6366f1", textTransform: "uppercase", letterSpacing: "0.5px" }}>
@@ -3346,9 +3553,7 @@ export function SchedulePage() {
                       required
                       placeholder="VD: Họp giao ban, Kiểm tra server, Bảo trì thiết bị..."
                       value={createEventModal.title}
-                      onChange={(e) =>
-                        setCreateEventModal((prev) => ({ ...prev, title: e.target.value }))
-                      }
+                      onChange={(e) => setCreateEventModal((prev) => ({ ...prev, title: e.target.value }))}
                       style={{
                         width: "100%",
                         padding: "10px 14px",
@@ -3357,46 +3562,65 @@ export function SchedulePage() {
                         fontSize: 14,
                         boxSizing: "border-box",
                         background: "#ffffff",
-                        outline: "none"
+                        outline: "none",
+                        color: "#0f172a",
                       }}
+                      autoFocus
                     />
                   </div>
 
+                  {/* LOẠI SỰ KIỆN */}
                   <div>
-                    <label style={{ display: "block", fontSize: 13, fontWeight: 600, color: "#334155", marginBottom: 6 }}>
-                      Ngày diễn ra <span style={{ color: "#ef4444" }}>*</span>
+                    <label style={{ display: "block", fontSize: 12.5, fontWeight: 600, color: "#334155", marginBottom: 6 }}>
+                      Loại sự kiện
                     </label>
-                    <input
-                      type="date"
-                      required
-                      value={createEventModal.work_date || ""}
-                      onChange={(e) =>
-                        setCreateEventModal((prev) => ({ ...prev, work_date: e.target.value }))
-                      }
-                      style={{
-                        width: "100%",
-                        padding: "10px 12px",
-                        borderRadius: 10,
-                        border: "1.5px solid #cbd5e1",
-                        fontSize: 13,
-                        boxSizing: "border-box",
-                        background: "#ffffff",
-                        fontWeight: 600
-                      }}
-                    />
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      {[
+                        { id: "meeting", label: "Họp", icon: "📌", color: "#7c3aed", bg: "#f3e8ff", border: "#c084fc" },
+                        { id: "task", label: "Nhiệm vụ", icon: "⚡", color: "#2563eb", bg: "#eff6ff", border: "#93c5fd" },
+                        { id: "maintenance", label: "Bảo trì", icon: "🔧", color: "#ea580c", bg: "#fff7ed", border: "#fdba74" },
+                        { id: "handover", label: "Bàn giao", icon: "📋", color: "#059669", bg: "#ecfdf5", border: "#6ee7b7" },
+                        { id: "general", label: "Chung", icon: "📢", color: "#475569", bg: "#f8fafc", border: "#cbd5e1" },
+                      ].map((item) => {
+                        const isCur = (createEventModal.event_type || "meeting") === item.id;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() => setCreateEventModal((prev) => ({ ...prev, event_type: item.id }))}
+                            style={{
+                              padding: "6px 11px",
+                              borderRadius: 8,
+                              fontSize: 12.5,
+                              fontWeight: 700,
+                              cursor: "pointer",
+                              border: isCur ? `1.5px solid ${item.border}` : "1px solid #cbd5e1",
+                              background: isCur ? item.bg : "#ffffff",
+                              color: isCur ? item.color : "#64748b",
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 5,
+                              transition: "all 0.15s ease",
+                            }}
+                          >
+                            <span>{item.icon}</span>
+                            <span>{item.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
 
+                  {/* GHI CHÚ THÊM */}
                   <div>
-                    <label style={{ display: "block", fontSize: 13, fontWeight: 600, color: "#334155", marginBottom: 6 }}>
-                      Mô tả chi tiết / Hướng dẫn công việc
+                    <label style={{ display: "block", fontSize: 12.5, fontWeight: 600, color: "#334155", marginBottom: 6 }}>
+                      Ghi chú thêm
                     </label>
                     <textarea
-                      rows={4}
-                      placeholder="Nhập nội dung chi tiết, yêu cầu thực hiện hoặc lưu ý cần bàn giao..."
+                      placeholder="Chi tiết công việc hoặc nội dung cần lưu ý..."
                       value={createEventModal.description}
-                      onChange={(e) =>
-                        setCreateEventModal((prev) => ({ ...prev, description: e.target.value }))
-                      }
+                      onChange={(e) => setCreateEventModal((prev) => ({ ...prev, description: e.target.value }))}
+                      rows={3}
                       style={{
                         width: "100%",
                         padding: "10px 14px",
@@ -3405,13 +3629,16 @@ export function SchedulePage() {
                         fontSize: 13,
                         boxSizing: "border-box",
                         background: "#ffffff",
-                        resize: "vertical"
+                        outline: "none",
+                        resize: "none",
+                        fontFamily: "inherit",
+                        color: "#0f172a",
                       }}
                     />
                   </div>
                 </div>
 
-                {/* CỘT PHẢI: PHẠM VI CA TRỰC */}
+                {/* CỘT PHẢI: PHẠM VI CA ÁP DỤNG */}
                 <div
                   style={{
                     background: "#f8fafc",
@@ -3430,8 +3657,8 @@ export function SchedulePage() {
                     <span style={{ fontSize: 11, color: "#64748b" }}>Chọn 1 hoặc nhiều ca</span>
                   </div>
 
-                  {/* Quick Presets Buttons */}
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+                  {/* Phím chọn nhanh ca */}
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
                     <button
                       type="button"
                       onClick={() => handleToggleShiftSelection(0)}
@@ -3441,10 +3668,9 @@ export function SchedulePage() {
                         fontSize: 11,
                         fontWeight: 700,
                         cursor: "pointer",
-                        border: "1px solid",
-                        borderColor: (createEventModal.selected_shifts || []).includes(0) ? "#7e22ce" : "#cbd5e1",
-                        background: (createEventModal.selected_shifts || []).includes(0) ? "#f3e8ff" : "#ffffff",
-                        color: (createEventModal.selected_shifts || []).includes(0) ? "#6b21a8" : "#475569",
+                        border: createEventModal.all_shifts ? "1.5px solid #7e22ce" : "1px solid #cbd5e1",
+                        background: createEventModal.all_shifts ? "#f3e8ff" : "#ffffff",
+                        color: createEventModal.all_shifts ? "#6b21a8" : "#475569",
                         transition: "all 0.15s ease",
                       }}
                     >
@@ -3459,10 +3685,9 @@ export function SchedulePage() {
                         fontSize: 11,
                         fontWeight: 700,
                         cursor: "pointer",
-                        border: "1px solid",
-                        borderColor: JSON.stringify(createEventModal.selected_shifts) === JSON.stringify([1, 2, 3]) ? "#2563eb" : "#cbd5e1",
-                        background: JSON.stringify(createEventModal.selected_shifts) === JSON.stringify([1, 2, 3]) ? "#eff6ff" : "#ffffff",
-                        color: JSON.stringify(createEventModal.selected_shifts) === JSON.stringify([1, 2, 3]) ? "#1d4ed8" : "#475569",
+                        border: !createEventModal.all_shifts && JSON.stringify(createEventModal.selected_shifts) === JSON.stringify([1, 2, 3]) ? "1.5px solid #2563eb" : "1px solid #cbd5e1",
+                        background: !createEventModal.all_shifts && JSON.stringify(createEventModal.selected_shifts) === JSON.stringify([1, 2, 3]) ? "#eff6ff" : "#ffffff",
+                        color: !createEventModal.all_shifts && JSON.stringify(createEventModal.selected_shifts) === JSON.stringify([1, 2, 3]) ? "#1d4ed8" : "#475569",
                         transition: "all 0.15s ease",
                       }}
                     >
@@ -3477,10 +3702,9 @@ export function SchedulePage() {
                         fontSize: 11,
                         fontWeight: 700,
                         cursor: "pointer",
-                        border: "1px solid",
-                        borderColor: JSON.stringify(createEventModal.selected_shifts) === JSON.stringify([4, 5, 6]) ? "#ea580c" : "#cbd5e1",
-                        background: JSON.stringify(createEventModal.selected_shifts) === JSON.stringify([4, 5, 6]) ? "#fff7ed" : "#ffffff",
-                        color: JSON.stringify(createEventModal.selected_shifts) === JSON.stringify([4, 5, 6]) ? "#c2410c" : "#475569",
+                        border: !createEventModal.all_shifts && JSON.stringify(createEventModal.selected_shifts) === JSON.stringify([4, 5, 6]) ? "1.5px solid #ea580c" : "1px solid #cbd5e1",
+                        background: !createEventModal.all_shifts && JSON.stringify(createEventModal.selected_shifts) === JSON.stringify([4, 5, 6]) ? "#fff7ed" : "#ffffff",
+                        color: !createEventModal.all_shifts && JSON.stringify(createEventModal.selected_shifts) === JSON.stringify([4, 5, 6]) ? "#c2410c" : "#475569",
                         transition: "all 0.15s ease",
                       }}
                     >
@@ -3495,139 +3719,295 @@ export function SchedulePage() {
                         fontSize: 11,
                         fontWeight: 700,
                         cursor: "pointer",
-                        border: "1px solid",
-                        borderColor: JSON.stringify(createEventModal.selected_shifts) === JSON.stringify([7, 8, 9]) ? "#4f46e5" : "#cbd5e1",
-                        background: JSON.stringify(createEventModal.selected_shifts) === JSON.stringify([7, 8, 9]) ? "#eef2ff" : "#ffffff",
-                        color: JSON.stringify(createEventModal.selected_shifts) === JSON.stringify([7, 8, 9]) ? "#4338ca" : "#475569",
+                        border: !createEventModal.all_shifts && JSON.stringify(createEventModal.selected_shifts) === JSON.stringify([7, 8, 9]) ? "1.5px solid #8b5cf6" : "1px solid #cbd5e1",
+                        background: !createEventModal.all_shifts && JSON.stringify(createEventModal.selected_shifts) === JSON.stringify([7, 8, 9]) ? "#f5f3ff" : "#ffffff",
+                        color: !createEventModal.all_shifts && JSON.stringify(createEventModal.selected_shifts) === JSON.stringify([7, 8, 9]) ? "#6d28d9" : "#475569",
                         transition: "all 0.15s ease",
                       }}
                     >
                       🌙 Tối (7-9)
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => handleSelectShiftPreset([7, 8])}
-                      style={{
-                        padding: "5px 10px",
-                        borderRadius: 8,
-                        fontSize: 11,
-                        fontWeight: 700,
-                        cursor: "pointer",
-                        border: "1px solid",
-                        borderColor: JSON.stringify(createEventModal.selected_shifts) === JSON.stringify([7, 8]) ? "#9333ea" : "#cbd5e1",
-                        background: JSON.stringify(createEventModal.selected_shifts) === JSON.stringify([7, 8]) ? "#faf5ff" : "#ffffff",
-                        color: JSON.stringify(createEventModal.selected_shifts) === JSON.stringify([7, 8]) ? "#7e22ce" : "#475569",
-                        transition: "all 0.15s ease",
-                      }}
-                    >
-                      ⚡ Ca 7 & 8
-                    </button>
                   </div>
 
-                  {/* 9 Shifts Grid Selection */}
-                  <div
-                    style={{
-                      display: "grid",
-                      gridTemplateColumns: "repeat(3, 1fr)",
-                      gap: 6,
-                      padding: 6,
-                      borderRadius: 10,
-                      background: "#ffffff",
-                      border: "1px solid #e2e8f0",
-                    }}
-                  >
+                  {/* LƯỚI 9 CA LÀM VIỆC */}
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 7, marginTop: 4 }}>
                     {SHIFTS.map((s) => {
-                      const isSelected =
-                        (createEventModal.selected_shifts || []).includes(s.id);
+                      const isSel = createEventModal.all_shifts || createEventModal.selected_shifts?.includes(s.id);
                       return (
-                        <div
+                        <button
                           key={s.id}
+                          type="button"
                           onClick={() => handleToggleShiftSelection(s.id)}
                           style={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            padding: "6px 8px",
-                            borderRadius: 8,
+                            padding: "8px 6px",
+                            borderRadius: 9,
+                            fontSize: 12,
+                            fontWeight: isSel ? 700 : 500,
+                            border: isSel ? "1.5px solid #3b82f6" : "1px solid #cbd5e1",
+                            background: isSel ? "#eff6ff" : "#ffffff",
+                            color: isSel ? "#1d4ed8" : "#475569",
                             cursor: "pointer",
-                            border: isSelected ? "1.5px solid #2563eb" : "1px solid #e2e8f0",
-                            background: isSelected ? "#eff6ff" : "#f8fafc",
+                            textAlign: "center",
                             transition: "all 0.15s ease",
-                            userSelect: "none",
+                            display: "flex",
+                            flexDirection: "column",
+                            alignItems: "center",
+                            gap: 2,
                           }}
                         >
-                          <div style={{ overflow: "hidden" }}>
-                            <div style={{
-                              fontSize: 11,
-                              fontWeight: isSelected ? 800 : 700,
-                              color: isSelected ? "#1d4ed8" : "#1e293b",
-                              whiteSpace: "nowrap",
-                            }}>
-                              Ca {s.id}
-                            </div>
-                            <div style={{ fontSize: 9.5, color: isSelected ? "#3b82f6" : "#64748b" }}>
-                              {s.startTime}
-                            </div>
-                          </div>
-                          <div
-                            style={{
-                              width: 15,
-                              height: 15,
-                              borderRadius: 4,
-                              border: isSelected ? "none" : "1.5px solid #cbd5e1",
-                              background: isSelected ? "#2563eb" : "transparent",
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "center",
-                              color: "#ffffff",
-                              fontSize: 10,
-                              fontWeight: 900,
-                              flexShrink: 0,
-                              marginLeft: 2,
-                            }}
-                          >
-                            {isSelected && "✓"}
-                          </div>
-                        </div>
+                          <span style={{ fontWeight: 800 }}>Ca {s.id}</span>
+                          <span style={{ fontSize: 9.5, opacity: 0.8 }}>{s.label || s.time || `${s.startTime}-${s.endTime}`}</span>
+                        </button>
                       );
                     })}
-                  </div>
-
-                  {/* Summary bar */}
-                  <div style={{ fontSize: 11, padding: "6px 10px", borderRadius: 8, background: "#ffffff", border: "1px solid #e2e8f0" }}>
-                    {(createEventModal.selected_shifts || []).includes(0) ? (
-                      <span style={{ color: "#7e22ce", fontWeight: 700 }}>
-                        🌟 Áp dụng toàn bộ 9 ca trong ngày
-                      </span>
-                    ) : (createEventModal.selected_shifts || []).length > 0 ? (
-                      <span style={{ color: "#2563eb", fontWeight: 700 }}>
-                        📌 Đang chọn {(createEventModal.selected_shifts || []).length} ca:{" "}
-                        {(createEventModal.selected_shifts || []).map((id) => `Ca ${id}`).join(", ")}
-                      </span>
-                    ) : (
-                      <span style={{ color: "#ef4444", fontWeight: 700 }}>
-                        ⚠️ Hãy chọn ít nhất 1 ca hoặc bấm Cả ngày
-                      </span>
-                    )}
                   </div>
                 </div>
               </div>
 
-              {/* FOOTER ACTIONS */}
-              <div style={{ display: "flex", justifyContent: "flex-end", gap: 12, paddingTop: 12, borderTop: "1px solid #f1f5f9" }}>
+              {/* KHỐI 3: THỜI GIAN & THỜI LƯỢNG (1 NGÀY, TRONG 1 TUẦN, CẢ THÁNG) */}
+              <div
+                style={{
+                  background: "#f8fafc",
+                  border: "1px solid #e2e8f0",
+                  borderRadius: 14,
+                  padding: "16px 18px",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 12,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                  <div style={{ fontSize: 12, fontWeight: 700, color: "#0284c7", textTransform: "uppercase", letterSpacing: "0.5px" }}>
+                    📅 3. Thời gian tổ chức sự kiện
+                  </div>
+                  <span style={{ fontSize: 11, color: "#64748b" }}>Tổ chức 1 ngày, trong 1 tuần hoặc cả tháng</span>
+                </div>
+
+                {/* Các nút chọn nhanh thời lượng */}
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  {/* 1 ngày */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const today = formatLocalDate(new Date());
+                      setCreateEventModal((prev) => ({
+                        ...prev,
+                        work_date: today,
+                        end_date: today,
+                        duration_type: "day",
+                      }));
+                    }}
+                    style={{
+                      padding: "6px 14px",
+                      borderRadius: 8,
+                      fontSize: 12.5,
+                      fontWeight: 700,
+                      cursor: "pointer",
+                      border: createEventModal.work_date === createEventModal.end_date ? "1.5px solid #2563eb" : "1px solid #cbd5e1",
+                      background: createEventModal.work_date === createEventModal.end_date ? "#eff6ff" : "#ffffff",
+                      color: createEventModal.work_date === createEventModal.end_date ? "#1d4ed8" : "#475569",
+                    }}
+                  >
+                    1 ngày (Hôm nay)
+                  </button>
+
+                  {/* Trong 1 tuần */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const base = createEventModal.work_date ? parseLocalDate(createEventModal.work_date) : new Date();
+                      const mon = getMonday(base);
+                      const sunObj = parseLocalDate(mon);
+                      sunObj.setDate(sunObj.getDate() + 6);
+                      const sun = formatLocalDate(sunObj);
+                      setCreateEventModal((prev) => ({
+                        ...prev,
+                        work_date: mon,
+                        end_date: sun,
+                        duration_type: "week",
+                      }));
+                    }}
+                    style={{
+                      padding: "6px 14px",
+                      borderRadius: 8,
+                      fontSize: 12.5,
+                      fontWeight: 700,
+                      cursor: "pointer",
+                      border: createEventModal.duration_type === "week" ? "1.5px solid #7c3aed" : "1px solid #cbd5e1",
+                      background: createEventModal.duration_type === "week" ? "#f3e8ff" : "#ffffff",
+                      color: createEventModal.duration_type === "week" ? "#6b21a8" : "#475569",
+                    }}
+                  >
+                    🗓️ Trong 1 tuần (T2 - CN)
+                  </button>
+
+                  {/* Tuần sau */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const base = createEventModal.work_date ? parseLocalDate(createEventModal.work_date) : new Date();
+                      const mon = parseLocalDate(getMonday(base));
+                      mon.setDate(mon.getDate() + 7);
+                      const nextMon = formatLocalDate(mon);
+                      const sunObj = parseLocalDate(nextMon);
+                      sunObj.setDate(sunObj.getDate() + 6);
+                      const nextSun = formatLocalDate(sunObj);
+                      setCreateEventModal((prev) => ({
+                        ...prev,
+                        work_date: nextMon,
+                        end_date: nextSun,
+                        duration_type: "week",
+                      }));
+                    }}
+                    style={{
+                      padding: "6px 14px",
+                      borderRadius: 8,
+                      fontSize: 12.5,
+                      fontWeight: 700,
+                      cursor: "pointer",
+                      border: "1px solid #cbd5e1",
+                      background: "#ffffff",
+                      color: "#475569",
+                    }}
+                  >
+                    Tuần sau
+                  </button>
+
+                  {/* Cả tháng */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const base = createEventModal.work_date ? parseLocalDate(createEventModal.work_date) : new Date();
+                      const y = base.getFullYear();
+                      const m = base.getMonth() + 1;
+                      const lastDay = new Date(y, m, 0).getDate();
+                      const mStart = `${y}-${String(m).padStart(2, "0")}-01`;
+                      const mEnd = `${y}-${String(m).padStart(2, "0")}-${String(lastDay).padStart(2, "0")}`;
+                      setCreateEventModal((prev) => ({
+                        ...prev,
+                        work_date: mStart,
+                        end_date: mEnd,
+                        duration_type: "month",
+                      }));
+                    }}
+                    style={{
+                      padding: "6px 14px",
+                      borderRadius: 8,
+                      fontSize: 12.5,
+                      fontWeight: 700,
+                      cursor: "pointer",
+                      border: createEventModal.duration_type === "month" ? "1.5px solid #0284c7" : "1px solid #cbd5e1",
+                      background: createEventModal.duration_type === "month" ? "#e0f2fe" : "#ffffff",
+                      color: createEventModal.duration_type === "month" ? "#0369a1" : "#475569",
+                    }}
+                  >
+                    📅 Cả tháng
+                  </button>
+                </div>
+
+                {/* 2 ô chọn ngày bắt đầu & kết thúc */}
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 14 }}>
+                  <div>
+                    <label style={{ display: "block", fontSize: 12, fontWeight: 600, color: "#475569", marginBottom: 5 }}>
+                      Ngày bắt đầu
+                    </label>
+                    <input
+                      type="date"
+                      value={createEventModal.work_date || ""}
+                      onChange={(e) => {
+                        const newStart = e.target.value;
+                        setCreateEventModal((prev) => ({
+                          ...prev,
+                          work_date: newStart,
+                          end_date: prev.end_date < newStart ? newStart : prev.end_date,
+                        }));
+                      }}
+                      style={{
+                        width: "100%",
+                        padding: "8px 12px",
+                        borderRadius: 8,
+                        border: "1.5px solid #cbd5e1",
+                        background: "#ffffff",
+                        fontSize: 13,
+                        boxSizing: "border-box",
+                        outline: "none",
+                        color: "#0f172a",
+                      }}
+                    />
+                  </div>
+
+                  <div>
+                    <label style={{ display: "block", fontSize: 12, fontWeight: 600, color: "#475569", marginBottom: 5 }}>
+                      Ngày kết thúc
+                    </label>
+                    <input
+                      type="date"
+                      value={createEventModal.end_date || createEventModal.work_date || ""}
+                      min={createEventModal.work_date || ""}
+                      onChange={(e) => setCreateEventModal((prev) => ({ ...prev, end_date: e.target.value }))}
+                      style={{
+                        width: "100%",
+                        padding: "8px 12px",
+                        borderRadius: 8,
+                        border: "1.5px solid #cbd5e1",
+                        background: "#ffffff",
+                        fontSize: 13,
+                        boxSizing: "border-box",
+                        outline: "none",
+                        color: "#0f172a",
+                      }}
+                    />
+                  </div>
+                </div>
+
+                {/* Dòng xem trước thời lượng */}
+                {getDurationEventPreview(createEventModal) && (
+                  <div
+                    style={{
+                      padding: "8px 12px",
+                      borderRadius: 8,
+                      background: "#f1f5f9",
+                      fontSize: 12,
+                      color: "#475569",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                    }}
+                  >
+                    <span style={{ fontWeight: 600 }}>{getDurationEventPreview(createEventModal)}</span>
+                    <span style={{ fontSize: 11, color: "#64748b" }}>
+                      {createEventModal.all_shifts
+                        ? "• Cả ngày (9 ca)"
+                        : `• Ca: ${createEventModal.selected_shifts?.join(", ") || "Chưa chọn"}`}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {/* FOOTER NÚT BẤM */}
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "flex-end",
+                  gap: 12,
+                  marginTop: 20,
+                  paddingTop: 16,
+                  borderTop: "1px solid #f1f5f9",
+                }}
+              >
                 <button
                   type="button"
                   onClick={() => setCreateEventModal((prev) => ({ ...prev, open: false }))}
                   style={{
                     background: "#f1f5f9",
                     color: "#475569",
-                    border: "1px solid #e2e8f0",
+                    border: "1px solid #cbd5e1",
                     padding: "9px 20px",
                     borderRadius: 10,
                     fontWeight: 600,
                     fontSize: 14,
                     cursor: "pointer",
-                    transition: "all 0.15s ease"
                   }}
                 >
                   Hủy bỏ
@@ -3647,7 +4027,6 @@ export function SchedulePage() {
                     display: "flex",
                     alignItems: "center",
                     gap: 8,
-                    transition: "all 0.15s ease"
                   }}
                 >
                   <Calendar size={16} />
