@@ -123,6 +123,7 @@ export function TasksPage() {
   const [reviewComment, setReviewComment] = useState("");
   const [reviewPenaltyPoints, setReviewPenaltyPoints] = useState(1);
   const [reviewActionMode, setReviewActionMode] = useState("approve"); // 'approve' | 'rework' | 'penalty' 
+  const [submittingReview, setSubmittingReview] = useState(false); 
   const [rejectModalSubtask, setRejectModalSubtask] = useState(null); // { id, title }
   const [editingSubtask, setEditingSubtask] = useState(null); // subtask object to edit
   const [editingTask, setEditingTask] = useState(null); // root task object to edit
@@ -371,10 +372,12 @@ export function TasksPage() {
 
   const handleReviewSubtask = async (actionType) => {
     // actionType: 'approve' | 'rework' | 'penalty'
+    if (submittingReview) return;
     if ((actionType === 'rework' || actionType === 'penalty') && !reviewComment.trim()) {
       showToast(actionType === 'penalty' ? "Vui lòng nhập lý do đánh giá không đạt / phạt trừ điểm!" : "Vui lòng nhập nhận xét / lý do yêu cầu làm lại!", "danger");
       return;
     }
+    setSubmittingReview(true);
     try {
       const isApprove = actionType === 'approve';
       const isPenalty = actionType === 'penalty';
@@ -400,15 +403,23 @@ export function TasksPage() {
       fetchTaskStats();
     } catch (err) {
       showToast(err.message || "Lỗi khi xử lý mục việc.", "danger");
+    } finally {
+      setSubmittingReview(false);
     }
   };
 
-  const handleReopenSubtask = async (subtaskId) => {
-    if (!window.confirm("Bạn có muốn cho làm lại mục việc này? Điểm trừ (phạt) vẫn được bảo lưu và mục việc sẽ được chuyển về trạng thái Đang làm để thành viên tiếp tục thực hiện.")) return;
+  const handleReopenSubtask = async (subtaskId, currentStatus) => {
+    const isFinished = currentStatus === "FINISHED";
+    const confirmMsg = isFinished
+      ? "Bạn có muốn mở lại mục việc đã hoàn thành này để làm tiếp? Điểm thưởng CP đã cộng sẽ tạm thu hồi cho đến khi nghiệm thu Đạt lại."
+      : "Bạn có muốn cho làm lại mục việc này? Điểm trừ (phạt) vẫn được bảo lưu và mục việc sẽ được chuyển về trạng thái Đang làm để thành viên tiếp tục thực hiện.";
+    if (!window.confirm(confirmMsg)) return;
     try {
-      const res = await api.reviewSubtask(subtaskId, false, "Cho phép làm lại mục việc", 1.0, false, 0);
+      const res = await api.reviewSubtask(subtaskId, false, isFinished ? "Mở lại mục việc để làm tiếp" : "Cho phép làm lại mục việc", 1.0, false, 0);
       showToast(res.message || "Đã chuyển mục việc về trạng thái Đang làm.");
       if (taskDetail) refreshTaskDetail(taskDetail.task.id);
+      fetchTasks();
+      fetchTaskStats();
     } catch (err) {
       showToast(err.message || "Lỗi khi mở lại mục việc.", "danger");
     }
@@ -1876,8 +1887,8 @@ export function TasksPage() {
 
 
 
-                                  {/* 3. Leader reviews when in REVIEW */}
-                                  {sub.status === "REVIEW" && isPersonInCharge && (
+                                  {/* 3. Leader reviews when in REVIEW or PROCESSING */}
+                                  {(sub.status === "REVIEW" || sub.status === "PROCESSING") && isPersonInCharge && (
                                     <button
                                       onClick={() => {
                                         setReviewModalSubtask({ id: sub.id, title: sub.title, cp_points: sub.cp_points, mode: 'review' });
@@ -1889,7 +1900,7 @@ export function TasksPage() {
                                         display: "flex",
                                         alignItems: "center",
                                         gap: 5,
-                                        background: "#198754",
+                                        background: sub.status === "REVIEW" ? "#198754" : "#059669",
                                         color: "#ffffff",
                                         border: "none",
                                         padding: "6px 14px",
@@ -1899,16 +1910,17 @@ export function TasksPage() {
                                         cursor: "pointer",
                                         boxShadow: "0 2px 4px rgba(25,135,84,0.2)",
                                       }}
+                                      title={sub.status === "REVIEW" ? "Nghiệm thu mục việc chờ duyệt" : "Duyệt nhanh hoặc đánh giá mục việc đang làm"}
                                     >
                                       <Search size={13} />
                                       <span>Nghiệm Thu (Trưởng Nhóm)</span>
                                     </button>
                                   )}
 
-                                  {/* 4. Reopen if FAILED */}
-                                  {sub.status === "FAILED" && isPersonInCharge && (
+                                  {/* 4. Reopen if FAILED or FINISHED */}
+                                  {(sub.status === "FAILED" || sub.status === "FINISHED") && isPersonInCharge && (
                                     <button
-                                      onClick={() => handleReopenSubtask(sub.id)}
+                                      onClick={() => handleReopenSubtask(sub.id, sub.status)}
                                       style={{
                                         display: "flex",
                                         alignItems: "center",
@@ -1922,10 +1934,12 @@ export function TasksPage() {
                                         fontWeight: 600,
                                         cursor: "pointer",
                                       }}
-                                      title="Cho phép thành viên làm lại mục việc này (vẫn bảo lưu điểm trừ phạt trước đó)"
+                                      title={sub.status === "FINISHED" 
+                                        ? "Mở lại mục việc này để thành viên làm tiếp (tạm thu hồi điểm thưởng CP)" 
+                                        : "Cho phép thành viên làm lại mục việc này (vẫn bảo lưu điểm trừ phạt trước đó)"}
                                     >
                                       <RotateCcw size={13} />
-                                      <span>Cho Làm Lại</span>
+                                      <span>{sub.status === "FINISHED" ? "Mở Lại Làm Tiếp" : "Cho Làm Lại"}</span>
                                     </button>
                                   )}
 
@@ -2126,6 +2140,7 @@ export function TasksPage() {
           isOpen={showAddSubtaskModal}
           onClose={() => setShowAddSubtaskModal(false)}
           taskId={taskDetail.task.id}
+          taskPlannedDate={taskDetail.task.planned_date}
           taskDeadline={taskDetail.task.deadline}
           assignedLeader={{
             id: taskDetail.task.leader_id,
@@ -2266,6 +2281,7 @@ export function TasksPage() {
               <div style={{ display: "flex", justifyContent: "flex-end", gap: 10 }}>
                 <button
                   type="button"
+                  disabled={submittingReview}
                   onClick={() => setReviewModalSubtask(null)}
                   style={{
                     padding: "8px 18px",
@@ -2275,13 +2291,15 @@ export function TasksPage() {
                     color: "#475569",
                     fontWeight: 600,
                     fontSize: 13,
-                    cursor: "pointer",
+                    cursor: submittingReview ? "not-allowed" : "pointer",
+                    opacity: submittingReview ? 0.6 : 1,
                   }}
                 >
                   Hủy
                 </button>
                 <button
                   type="button"
+                  disabled={submittingReview}
                   onClick={() => handleReviewSubtask('penalty')}
                   style={{
                     background: "#dc2626",
@@ -2291,17 +2309,19 @@ export function TasksPage() {
                     borderRadius: 8,
                     fontWeight: 700,
                     fontSize: 13,
-                    cursor: "pointer",
+                    cursor: submittingReview ? "not-allowed" : "pointer",
+                    opacity: submittingReview ? 0.6 : 1,
                     boxShadow: "0 2px 4px rgba(220,38,38,0.25)",
                   }}
                 >
-                  Xác Nhận Phạt Trừ CP
+                  {submittingReview ? "Đang xử lý..." : "Xác Nhận Phạt Trừ CP"}
                 </button>
               </div>
             ) : (
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
                 <button
                   type="button"
+                  disabled={submittingReview}
                   onClick={() => {
                     if (reviewActionMode !== 'penalty') {
                       setReviewActionMode('penalty');
@@ -2317,15 +2337,17 @@ export function TasksPage() {
                     borderRadius: 8,
                     fontWeight: 700,
                     fontSize: 13,
-                    cursor: "pointer",
+                    cursor: submittingReview ? "not-allowed" : "pointer",
+                    opacity: submittingReview ? 0.6 : 1,
                   }}
                 >
-                  {reviewActionMode === 'penalty' ? "Xác Nhận Phạt Trừ CP" : "❌ Không Đạt (Trừ CP)"}
+                  {submittingReview ? "Đang xử lý..." : (reviewActionMode === 'penalty' ? "Xác Nhận Phạt Trừ CP" : "❌ Không Đạt (Trừ CP)")}
                 </button>
 
                 <div style={{ display: "flex", gap: 10 }}>
                   <button
                     type="button"
+                    disabled={submittingReview}
                     onClick={() => handleReviewSubtask('rework')}
                     style={{
                       background: "#f8fafc",
@@ -2335,13 +2357,15 @@ export function TasksPage() {
                       borderRadius: 8,
                       fontWeight: 600,
                       fontSize: 13,
-                      cursor: "pointer",
+                      cursor: submittingReview ? "not-allowed" : "pointer",
+                      opacity: submittingReview ? 0.6 : 1,
                     }}
                   >
-                    Yêu Cầu Sửa Lại
+                    {submittingReview ? "Đang xử lý..." : "Yêu Cầu Sửa Lại"}
                   </button>
                   <button
                     type="button"
+                    disabled={submittingReview}
                     onClick={() => handleReviewSubtask('approve')}
                     style={{
                       background: "#16a34a",
@@ -2351,11 +2375,12 @@ export function TasksPage() {
                       borderRadius: 8,
                       fontWeight: 700,
                       fontSize: 13,
-                      cursor: "pointer",
+                      cursor: submittingReview ? "not-allowed" : "pointer",
+                      opacity: submittingReview ? 0.6 : 1,
                       boxShadow: "0 2px 4px rgba(22,163,74,0.25)",
                     }}
                   >
-                    Duyệt Đạt (+CP)
+                    {submittingReview ? "Đang duyệt..." : "Duyệt Đạt (+CP)"}
                   </button>
                 </div>
               </div>
@@ -2479,6 +2504,7 @@ export function TasksPage() {
           isOpen={!!editingSubtask}
           onClose={() => setEditingSubtask(null)}
           subtask={editingSubtask}
+          taskPlannedDate={taskDetail?.task?.planned_date}
           taskDeadline={taskDetail?.task?.deadline}
           allMembers={allMembers}
           totalCp={taskDetail?.task?.total_cp || 0}
@@ -2571,6 +2597,13 @@ function CreateTaskModal({ isOpen, onClose, allMembers, onSuccess }) {
     if (!deadline || !deadline.trim()) {
       setError("Vui lòng chọn Hạn chót (ngày và giờ) hoàn thành nhiệm vụ!");
       return;
+    }
+    if (plannedDate && deadline) {
+      const pDate = `${plannedDate}T00:00`;
+      if (deadline < pDate) {
+        setError(`Hạn chót nhiệm vụ không thể đặt trước ngày dự kiến bắt đầu (${plannedDate})!`);
+        return;
+      }
     }
 
     try {
@@ -2890,6 +2923,7 @@ function CreateTaskModal({ isOpen, onClose, allMembers, onSuccess }) {
                 <input
                   type="datetime-local"
                   required
+                  min={plannedDate ? `${plannedDate}T00:00` : undefined}
                   value={deadline}
                   onChange={(e) => setDeadline(e.target.value)}
                   style={{
@@ -2995,12 +3029,33 @@ function CreateTaskModal({ isOpen, onClose, allMembers, onSuccess }) {
 
 
 /* ================= MODAL COMPONENT: ADD SUBTASK (BỐ CỤC CHUẨN TIẾNG VIỆT) ================= */
-function AddSubtaskModal({ isOpen, onClose, taskId, taskDeadline, assignedLeader, allMembers = [], totalCp = 0, currentAllocatedCp = 0, onSuccess }) {
+function AddSubtaskModal({ isOpen, onClose, taskId, taskPlannedDate, taskDeadline, assignedLeader, allMembers = [], totalCp = 0, currentAllocatedCp = 0, onSuccess }) {
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [dueAt, setDueAt] = useState("");
   const remainingCp = Math.max(0, totalCp - currentAllocatedCp);
   const [cpPoints, setCpPoints] = useState(() => (totalCp > 0 && remainingCp > 0 ? Math.min(1, remainingCp) : 1));
+
+  // Tính toán mốc min (không được trước ngày bắt đầu nhiệm vụ cha)
+  const minDueAt = useMemo(() => {
+    if (!taskPlannedDate) return undefined;
+    const plannedOnly = taskPlannedDate.substring(0, 10);
+    return `${plannedOnly}T00:00`;
+  }, [taskPlannedDate]);
+
+  // Tính toán mốc max (không được vượt quá hạn chót nhiệm vụ cha nếu có)
+  const maxDueAt = useMemo(() => {
+    if (!taskDeadline) return undefined;
+    const s = taskDeadline.replace(" ", "T");
+    return s.length >= 16 ? s.substring(0, 16) : s;
+  }, [taskDeadline]);
+
+  // Đảm bảo không bao giờ để min > max làm vô hiệu hóa bộ chọn ngày của trình duyệt
+  const safeMinDueAt = useMemo(() => {
+    if (minDueAt && maxDueAt && minDueAt > maxDueAt) return undefined;
+    return minDueAt;
+  }, [minDueAt, maxDueAt]);
+
   // Cho phép giao mục việc cho cả thành viên và Leader (chỉ loại trừ Admin)
   const assignableMembers = useMemo(() => {
     return (allMembers || []).filter((m) => m.role !== 'admin');
@@ -3048,6 +3103,15 @@ function AddSubtaskModal({ isOpen, onClose, taskId, taskDeadline, assignedLeader
     }
     if (!dueAt || !dueAt.trim()) {
       setError("Vui lòng chọn Hạn chót (ngày và giờ) cho mục việc!");
+      return;
+    }
+    if (safeMinDueAt && dueAt < safeMinDueAt) {
+      const minDisplay = taskPlannedDate ? taskPlannedDate.substring(0, 10) : "";
+      setError(`Hạn chót mục việc không thể đặt trước ngày bắt đầu nhiệm vụ (${minDisplay})!`);
+      return;
+    }
+    if (maxDueAt && dueAt > maxDueAt) {
+      setError(`Hạn chót mục việc không được vượt quá hạn chót của nhiệm vụ (${taskDeadline})!`);
       return;
     }
 
@@ -3422,6 +3486,8 @@ function AddSubtaskModal({ isOpen, onClose, taskId, taskDeadline, assignedLeader
               <input
                 type="datetime-local"
                 required
+                min={safeMinDueAt}
+                max={maxDueAt}
                 value={dueAt}
                 onChange={(e) => setDueAt(e.target.value)}
                 style={{
@@ -3434,6 +3500,10 @@ function AddSubtaskModal({ isOpen, onClose, taskId, taskDeadline, assignedLeader
                   outlineColor: "#93c5fd",
                 }}
               />
+              <small style={{ fontSize: 11, color: "#64748b", marginTop: 4, display: "block" }}>
+                📅 Khung hạn chót: <strong>{taskPlannedDate ? `từ ${taskPlannedDate.substring(0, 10)}` : "tùy chọn"}</strong>
+                {taskDeadline ? ` đến ${taskDeadline}` : ""}.
+              </small>
             </div>
           </div>
 
@@ -3622,11 +3692,33 @@ function RejectSubtaskModal({ isOpen, onClose, subtask, onSuccess }) {
 }
 
 /* ================= MODAL: EDIT / REASSIGN SUBTASK ================= */
-function EditSubtaskModal({ isOpen, onClose, subtask, taskDeadline, allMembers = [], totalCp = 0, currentAllocatedCp = 0, onSuccess }) {
+function EditSubtaskModal({ isOpen, onClose, subtask, taskPlannedDate, taskDeadline, allMembers = [], totalCp = 0, currentAllocatedCp = 0, onSuccess }) {
   const [title, setTitle] = useState(subtask?.title || "");
   const [description, setDescription] = useState(subtask?.description || "");
   const [dueAt, setDueAt] = useState(subtask?.due_at ? subtask.due_at.replace(" ", "T").slice(0, 16) : "");
   const [cpPoints, setCpPoints] = useState(subtask?.cp_points ?? 1);
+
+  // Tính toán mốc min (không được trước ngày bắt đầu nhiệm vụ cha)
+  const minDueAt = useMemo(() => {
+    if (subtask?.status === "FINISHED") return undefined;
+    if (!taskPlannedDate) return undefined;
+    const plannedOnly = taskPlannedDate.substring(0, 10);
+    return `${plannedOnly}T00:00`;
+  }, [taskPlannedDate, subtask?.status]);
+
+  // Tính toán mốc max (không được vượt quá hạn chót nhiệm vụ cha nếu có)
+  const maxDueAt = useMemo(() => {
+    if (subtask?.status === "FINISHED") return undefined;
+    if (!taskDeadline) return undefined;
+    const s = taskDeadline.replace(" ", "T");
+    return s.length >= 16 ? s.substring(0, 16) : s;
+  }, [taskDeadline, subtask?.status]);
+
+  // Đảm bảo không bao giờ để min > max làm vô hiệu hóa bộ chọn ngày của trình duyệt
+  const safeMinDueAt = useMemo(() => {
+    if (minDueAt && maxDueAt && minDueAt > maxDueAt) return undefined;
+    return minDueAt;
+  }, [minDueAt, maxDueAt]);
 
   // Cho phép giao mục việc cho cả thành viên và Leader (chỉ loại trừ Admin)
   const assignableMembers = useMemo(() => {
@@ -3693,6 +3785,15 @@ function EditSubtaskModal({ isOpen, onClose, subtask, taskDeadline, allMembers =
     }
     if (!dueAt || !dueAt.trim()) {
       setError("Vui lòng chọn Hạn chót (ngày và giờ) cho mục việc!");
+      return;
+    }
+    if (safeMinDueAt && dueAt < safeMinDueAt) {
+      const minDisplay = taskPlannedDate ? taskPlannedDate.substring(0, 10) : "";
+      setError(`Hạn chót mục việc không thể đặt trước ngày bắt đầu nhiệm vụ (${minDisplay})!`);
+      return;
+    }
+    if (maxDueAt && dueAt > maxDueAt) {
+      setError(`Hạn chót mục việc không được vượt quá hạn chót của nhiệm vụ (${taskDeadline})!`);
       return;
     }
 
@@ -4084,6 +4185,8 @@ function EditSubtaskModal({ isOpen, onClose, subtask, taskDeadline, allMembers =
               <input
                 type="datetime-local"
                 required
+                min={safeMinDueAt}
+                max={maxDueAt}
                 value={dueAt}
                 onChange={(e) => setDueAt(e.target.value)}
                 style={{
@@ -4096,6 +4199,10 @@ function EditSubtaskModal({ isOpen, onClose, subtask, taskDeadline, allMembers =
                   outlineColor: "#93c5fd",
                 }}
               />
+              <small style={{ fontSize: 11, color: "#64748b", marginTop: 4, display: "block" }}>
+                📅 Khung hạn chót: <strong>{taskPlannedDate ? `từ ${taskPlannedDate.substring(0, 10)}` : "tùy chọn"}</strong>
+                {taskDeadline ? ` đến ${taskDeadline}` : ""}.
+              </small>
             </div>
           </div>
 
@@ -4682,6 +4789,7 @@ function EditTaskModal({ isOpen, onClose, task, allMembers = [], currentAllocate
                 <input
                   type="datetime-local"
                   required
+                  min={plannedDate ? `${plannedDate}T00:00` : undefined}
                   value={deadline}
                   onChange={(e) => setDeadline(e.target.value)}
                   style={{

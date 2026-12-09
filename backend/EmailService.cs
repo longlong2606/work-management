@@ -900,20 +900,23 @@ public static class EmailService
 
         try
         {
-           using var client = new SmtpClient(host, port)
-                {
-                    UseDefaultCredentials = false,
-                    Credentials = new NetworkCredential(user, password),
-                    EnableSsl = true,
-                    Timeout = 30000
-                };
+            using var client = new SmtpClient(host, port)
+            {
+                UseDefaultCredentials = false,
+                Credentials = new NetworkCredential(user, password),
+                EnableSsl = true,
+                Timeout = 25000,
+                DeliveryMethod = SmtpDeliveryMethod.Network
+            };
 
             var mail = new MailMessage
             {
-                From = new MailAddress(user, fromName),
+                From = new MailAddress(user, fromName, System.Text.Encoding.UTF8),
                 Subject = subject,
                 Body = htmlBody,
-                IsBodyHtml = true
+                IsBodyHtml = true,
+                SubjectEncoding = System.Text.Encoding.UTF8,
+                BodyEncoding = System.Text.Encoding.UTF8
             };
             mail.To.Add(recipientEmail);
 
@@ -928,12 +931,26 @@ public static class EmailService
         }
         catch (Exception ex)
         {
+            var detail = ex.InnerException != null ? $"{ex.Message} -> {ex.InnerException.Message}" : ex.Message;
+            Console.WriteLine($"[EmailService ERROR]: {ex}");
+
+            // Phân tích mã lỗi Google SMTP thường gặp
+            string userFriendlyError;
+            if (detail.Contains("closed") || detail.Contains("535") || detail.Contains("Username and Password not accepted") || detail.Contains("BadCredentials"))
+            {
+                userFriendlyError = "Máy chủ Google từ chối xác thực tài khoản (Lỗi: 535-5.7.8 BadCredentials / The connection was closed). Mật khẩu ứng dụng (App Password 16 ký tự) chưa đúng hoặc đã hết hạn. Vui lòng vào Cài đặt SMTP để cập nhật Mật khẩu ứng dụng mới từ myaccount.google.com/apppasswords.";
+            }
+            else
+            {
+                userFriendlyError = $"Máy chủ SMTP từ chối gửi ({detail}). Đã lưu thư vào Hòm Thư Đi (Outbox).";
+            }
+
             using var conn = Database.GetConnection();
             conn.Execute(
                 "INSERT INTO email_logs (recipient_email, recipient_name, subject, html_body, status) VALUES (@e, @n, @s, @b, 'simulated')",
                 new { e = recipientEmail, n = recipientName, s = subject, b = htmlBody });
 
-            return (false, "simulated", $"Máy chủ SMTP từ chối xác thực ({ex.Message}). Đã lưu thư vào Hòm Thư Đi (Outbox).");
+            return (false, "simulated", userFriendlyError);
         }
     }
 }

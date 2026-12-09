@@ -224,7 +224,8 @@ export function DoorLockPage() {
         const cur = captureRef.current;
         if (!cur?.active) return;
         const seen = new Set(cur.baseline);
-        const hit = (r.logs || []).find((l) => !seen.has(l.id) && l.status === "denied" && l.card_uid && l.card_uid !== "EXIT");
+        // Mọi lượt chạm thẻ: thẻ đã thêm thì khóa MỞ (granted), chỉ lọc "denied" sẽ không bao giờ báo "thẻ đã có"
+        const hit = (r.logs || []).find((l) => !seen.has(l.id) && l.card_uid && l.card_uid !== "EXIT");
         if (!hit) return;
         const mine = compactUid(hit.card_uid);
         const existing = cardsRef.current.find((c2) => compactUid(c2.card_uid) === mine);
@@ -232,7 +233,9 @@ export function DoorLockPage() {
           setForm((f) => ({ ...f, uid: prettyUid(hit.card_uid) }));
           setCapture(null);
         } else {
-          setCapture({ ...cur, baseline: [...cur.baseline, hit.id], note: `Thẻ này đã có${existing.card_holder ? ": " + existing.card_holder : ""}. Chạm thẻ khác.` });
+          const who = existing.card_holder ? `: ${holderLabel(existing)}` : "";
+          const off = existing.is_active ? "" : " (đang tạm khóa)";
+          setCapture({ ...cur, baseline: [...cur.baseline, hit.id], note: `Thẻ ${prettyUid(hit.card_uid)} đã được thêm rồi${who}${off}. Chạm thẻ khác.` });
         }
       } catch (e) { /* mạng chập chờn: thử lại lần sau */ }
     }, 2000);
@@ -832,7 +835,7 @@ export function DoorLockPage() {
               ) : (
                 <>
                   <p><strong>Chạm thẻ mới vào khóa…</strong> <span className="dl-num">còn {captureLeft} giây</span></p>
-                  {capture?.note && <p className="dl-muted">{capture.note}</p>}
+                  {capture?.note && <p className="dl-inline-error" role="alert">{capture.note}</p>}
                 </>
               )}
               <div className="dl-form-actions">

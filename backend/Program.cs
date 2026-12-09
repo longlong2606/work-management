@@ -271,6 +271,15 @@ app.MapPost("/api/tasks", (CreateTaskRequest req, HttpContext ctx) =>
 
     if (string.IsNullOrWhiteSpace(req.title))
         return Results.BadRequest(new { detail = "Tiêu đề nhiệm vụ không được để trống!" });
+
+    if (!string.IsNullOrWhiteSpace(req.planned_date) && !string.IsNullOrWhiteSpace(req.deadline))
+    {
+        if (DateTime.TryParse(req.planned_date, out var pd) && DateTime.TryParse(req.deadline, out var dl))
+        {
+            if (dl < pd.Date)
+                return Results.BadRequest(new { detail = $"Hạn chót nhiệm vụ ({dl:dd/MM/yyyy HH:mm}) không thể đặt trước ngày dự kiến bắt đầu ({pd:dd/MM/yyyy})!" });
+        }
+    }
     if (string.IsNullOrWhiteSpace(req.deadline))
         return Results.BadRequest(new { detail = "Hạn chót (Deadline) không được để trống!" });
     if (req.leader_id <= 0)
@@ -350,6 +359,15 @@ app.MapPut("/api/tasks/{id:long}", (long id, UpdateTaskRequest req, HttpContext 
 
     if (string.IsNullOrWhiteSpace(req.title))
         return Results.BadRequest(new { detail = "Tiêu đề nhiệm vụ không được để trống!" });
+
+    if (!string.IsNullOrWhiteSpace(req.planned_date) && !string.IsNullOrWhiteSpace(req.deadline))
+    {
+        if (DateTime.TryParse(req.planned_date, out var pd) && DateTime.TryParse(req.deadline, out var dl))
+        {
+            if (dl < pd.Date)
+                return Results.BadRequest(new { detail = $"Hạn chót nhiệm vụ ({dl:dd/MM/yyyy HH:mm}) không thể đặt trước ngày dự kiến bắt đầu ({pd:dd/MM/yyyy})!" });
+        }
+    }
 
     long targetLeaderId = req.leader_id > 0 ? req.leader_id : (existingLeaderId ?? currentUser.id);
     int totalCp = Math.Max(0, req.total_cp);
@@ -581,7 +599,7 @@ app.MapPost("/api/tasks/{taskId:long}/subtasks", (long taskId, CreateSubtaskRequ
     if (currentUser == null) return Results.Unauthorized();
 
     using var conn = Database.GetConnection();
-    var task = conn.QueryFirstOrDefault<dynamic>("SELECT id, title, leader_id, status FROM tasks WHERE id = @taskId", new { taskId });
+    var task = conn.QueryFirstOrDefault<dynamic>("SELECT id, title, planned_date, deadline, leader_id, status FROM tasks WHERE id = @taskId", new { taskId });
     if (task == null) return Results.NotFound(new { detail = "Nhiệm vụ cha không tồn tại!" });
 
     if ((string)task.status == "FINISHED")
@@ -599,6 +617,21 @@ app.MapPost("/api/tasks/{taskId:long}/subtasks", (long taskId, CreateSubtaskRequ
 
     if (string.IsNullOrWhiteSpace(req.due_at))
         return Results.BadRequest(new { detail = "Hạn chót mục việc (ngày và giờ) không được để trống!" });
+
+    if (!DateTime.TryParse(req.due_at, out var parsedDueAt))
+        return Results.BadRequest(new { detail = "Định dạng hạn chót mục việc không hợp lệ!" });
+
+    if (!string.IsNullOrWhiteSpace((string?)task.planned_date) && DateTime.TryParse((string?)task.planned_date, out var taskPlannedDate))
+    {
+        if (parsedDueAt < taskPlannedDate.Date)
+            return Results.BadRequest(new { detail = $"Hạn chót mục việc ({parsedDueAt:dd/MM/yyyy HH:mm}) không thể đặt trước ngày bắt đầu nhiệm vụ ({taskPlannedDate:dd/MM/yyyy})!" });
+    }
+
+    if (!string.IsNullOrWhiteSpace((string?)task.deadline) && DateTime.TryParse((string?)task.deadline, out var taskDeadline))
+    {
+        if (parsedDueAt > taskDeadline)
+            return Results.BadRequest(new { detail = $"Hạn chót mục việc ({parsedDueAt:dd/MM/yyyy HH:mm}) không được vượt quá hạn chót của nhiệm vụ ({taskDeadline:dd/MM/yyyy HH:mm})!" });
+    }
 
     try
     {
@@ -698,7 +731,8 @@ app.MapPut("/api/subtasks/{id:long}", (long id, UpdateSubtaskRequest req, HttpCo
 
     using var conn = Database.GetConnection();
     var subtask = conn.QueryFirstOrDefault<dynamic>(@"
-        SELECT s.id, s.title, s.status AS subtask_status, s.quality_multiplier, s.task_id, t.title AS task_title, t.leader_id, t.status AS task_status 
+        SELECT s.id, s.title, s.status AS subtask_status, s.quality_multiplier, s.task_id, 
+               t.title AS task_title, t.planned_date, t.deadline, t.leader_id, t.status AS task_status 
         FROM subtasks s JOIN tasks t ON s.task_id = t.id 
         WHERE s.id = @id", new { id });
 
@@ -718,6 +752,24 @@ app.MapPut("/api/subtasks/{id:long}", (long id, UpdateSubtaskRequest req, HttpCo
 
     if (string.IsNullOrWhiteSpace(req.due_at))
         return Results.BadRequest(new { detail = "Hạn chót mục việc (ngày và giờ) không được để trống!" });
+
+    if (!DateTime.TryParse(req.due_at, out var parsedDueAt))
+        return Results.BadRequest(new { detail = "Định dạng hạn chót mục việc không hợp lệ!" });
+
+    if ((string?)subtask.subtask_status != "FINISHED")
+    {
+        if (!string.IsNullOrWhiteSpace((string?)subtask.planned_date) && DateTime.TryParse((string?)subtask.planned_date, out var taskPlannedDate))
+        {
+            if (parsedDueAt < taskPlannedDate.Date)
+                return Results.BadRequest(new { detail = $"Hạn chót mục việc ({parsedDueAt:dd/MM/yyyy HH:mm}) không thể đặt trước ngày bắt đầu nhiệm vụ ({taskPlannedDate:dd/MM/yyyy})!" });
+        }
+
+        if (!string.IsNullOrWhiteSpace((string?)subtask.deadline) && DateTime.TryParse((string?)subtask.deadline, out var taskDeadline))
+        {
+            if (parsedDueAt > taskDeadline)
+                return Results.BadRequest(new { detail = $"Hạn chót mục việc ({parsedDueAt:dd/MM/yyyy HH:mm}) không được vượt quá hạn chót của nhiệm vụ ({taskDeadline:dd/MM/yyyy HH:mm})!" });
+        }
+    }
 
     int cpPoints = Math.Max(0, req.cp_points);
 
@@ -1029,8 +1081,8 @@ app.MapPost("/api/subtasks/{id:long}/review", (long id, ReviewSubtaskRequest req
     // TRƯỜNG HỢP 1: Phạt trừ điểm CP do không hoàn thành / vi phạm
     if (req.is_penalty)
     {
-        if ((string)subtask.status != "REVIEW")
-            return Results.BadRequest(new { detail = "Chỉ có thể đánh giá không đạt / phạt trừ điểm khi mục việc đã được nộp duyệt (REVIEW)!" });
+        if ((string)subtask.status != "REVIEW" && (string)subtask.status != "PROCESSING")
+            return Results.BadRequest(new { detail = "Chỉ có thể đánh giá không đạt / phạt trừ điểm khi mục việc đang thực hiện hoặc chờ duyệt!" });
 
         if (string.IsNullOrWhiteSpace(req.comment))
             return Results.BadRequest(new { detail = "Vui lòng nhập lý do đánh giá không đạt / phạt trừ điểm!" });
@@ -1092,8 +1144,19 @@ app.MapPost("/api/subtasks/{id:long}/review", (long id, ReviewSubtaskRequest req
     // TRƯỜNG HỢP 2: Duyệt ĐẠT & Hoàn thành (cộng điểm CP)
     if (req.approve)
     {
-        if ((string)subtask.status != "REVIEW")
-            return Results.BadRequest(new { detail = $"Chỉ có thể nghiệm thu đạt khi mục việc đang ở trạng thái Chờ duyệt (REVIEW). Hiện tại: {subtask.status}" });
+        if ((string)subtask.status == "REJECTED")
+            return Results.BadRequest(new { detail = "Mục việc đang bị từ chối tiếp nhận, vui lòng giao lại trước khi nghiệm thu!" });
+
+        // Nếu đã FINISHED rồi, cập nhật lại nhận xét nếu có và trả về thành công (idempotent, tránh lỗi khi bấm nhanh / double-click)
+        if ((string)subtask.status == "FINISHED")
+        {
+            if (!string.IsNullOrWhiteSpace(req.comment))
+            {
+                conn.Execute("UPDATE subtasks SET review_comment = @comment, updated_at = CURRENT_TIMESTAMP WHERE id = @id",
+                    new { id, comment = req.comment.Trim() });
+            }
+            return Results.Ok(new { message = "Mục việc đã được duyệt ĐẠT và hoàn thành thành công!", task_finished = false });
+        }
 
         double qMultiplier = req.quality_multiplier > 0 ? req.quality_multiplier : 1.0;
         conn.Execute(@"
@@ -1167,15 +1230,17 @@ app.MapPost("/api/subtasks/{id:long}/review", (long id, ReviewSubtaskRequest req
 
         return Results.Ok(new { message = msg, task_finished = false, all_subtasks_resolved = allResolved });
     }
-    // TRƯỜNG HỢP 3: Yêu cầu sửa lại (từ REVIEW) HOẶC Cho làm lại (từ FAILED)
+    // TRƯỜNG HỢP 3: Yêu cầu sửa lại (từ REVIEW) HOẶC Cho làm lại (từ FAILED hoặc FINISHED)
     else
     {
         bool wasFailed = (string)subtask.status == "FAILED";
+        bool wasFinished = (string)subtask.status == "FINISHED";
         long taskId = Convert.ToInt64(subtask.task_id);
 
         conn.Execute(@"
             UPDATE subtasks SET 
                 status = 'PROCESSING', 
+                finished_at = NULL,
                 review_comment = @comment, 
                 updated_at = CURRENT_TIMESTAMP
             WHERE id = @id",
@@ -1184,6 +1249,12 @@ app.MapPost("/api/subtasks/{id:long}/review", (long id, ReviewSubtaskRequest req
                 id,
                 comment = wasFailed ? null : req.comment?.Trim()
             });
+
+        // Nếu mở lại từ FINISHED, thu hồi điểm thưởng CP dương (cp_earned > 0) cho đến khi nghiệm thu Đạt lại
+        if (wasFinished)
+        {
+            conn.Execute("DELETE FROM cp_transactions WHERE subtask_id = @id AND cp_earned > 0", new { id });
+        }
 
         // Nếu nhiệm vụ cha đã FINISHED, đưa về IN_PROGRESS vì có việc cần làm lại
         conn.Execute("UPDATE tasks SET status = 'IN_PROGRESS', finished_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = @taskId", new { taskId });
@@ -1201,10 +1272,12 @@ app.MapPost("/api/subtasks/{id:long}/review", (long id, ReviewSubtaskRequest req
                     {
                         uId,
                         senderId = currentUser.id,
-                        title = wasFailed ? "Được cho làm lại mục việc" : "Yêu cầu làm lại mục việc",
+                        title = wasFailed ? "Được cho làm lại mục việc" : (wasFinished ? "Mục việc được mở lại để làm tiếp" : "Yêu cầu làm lại mục việc"),
                         msg = wasFailed 
                             ? $"Trưởng nhóm đã cho phép bạn làm lại mục việc \"{subtask.title}\" (điểm phạt trừ vẫn bảo lưu). Vui lòng tiếp tục thực hiện và nộp duyệt khi hoàn tất."
-                            : $"Mục việc \"{subtask.title}\" được yêu cầu hoàn thiện lại. Nhận xét: {req.comment?.Trim()}",
+                            : (wasFinished
+                                ? $"Trưởng nhóm đã mở lại mục việc \"{subtask.title}\" để tiếp tục hoàn thiện. Nhận xét: {req.comment?.Trim()}"
+                                : $"Mục việc \"{subtask.title}\" được yêu cầu hoàn thiện lại. Nhận xét: {req.comment?.Trim()}"),
                         taskId
                     });
             }
@@ -1213,7 +1286,9 @@ app.MapPost("/api/subtasks/{id:long}/review", (long id, ReviewSubtaskRequest req
         return Results.Ok(new { 
             message = wasFailed 
                 ? "Đã cho làm lại mục việc. Mục việc đã chuyển về trạng thái Đang làm và điểm trừ vẫn được bảo lưu!" 
-                : "Đã chuyển mục việc về trạng thái Đang làm để thành viên tiếp tục hoàn thiện!" 
+                : (wasFinished
+                    ? "Đã mở lại mục việc về trạng thái Đang làm để tiếp tục hoàn thiện!"
+                    : "Đã chuyển mục việc về trạng thái Đang làm để thành viên tiếp tục hoàn thiện!")
         });
     }
 });
@@ -5231,6 +5306,7 @@ async Task<IResult> ProcessDoorLock(HttpContext ctx)
     string? timestamp = ctx.Request.Query["timestamp"].FirstOrDefault() 
                      ?? ctx.Request.Query["ts"].FirstOrDefault() 
                      ?? ctx.Request.Query["time"].FirstOrDefault();
+    bool unknownTime = ctx.Request.Query["unknown_time"] == "1";   // khóa: lượt cũ trước khi mất điện, không có giờ thật
     string? format = ctx.Request.Query["format"].FirstOrDefault();
     string? card_uid = ctx.Request.Query["card_uid"].FirstOrDefault()
                     ?? ctx.Request.Query["card"].FirstOrDefault()
@@ -5408,6 +5484,8 @@ async Task<IResult> ProcessDoorLock(HttpContext ctx)
     long nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     if (long.TryParse(timestamp, out var devTs) && devTs > 1704067200 && devTs < nowUnix + 300)
         localNow = DateTimeOffset.FromUnixTimeSeconds(devTs).UtcDateTime.AddHours(7).ToString("yyyy-MM-dd HH:mm:ss");
+    // Không rõ giờ thật: giờ ghi là giờ nhận (không đúng giờ quẹt), đánh dấu trong ghi chú
+    if (unknownTime) statusMessage = "[Không rõ giờ quẹt] " + statusMessage;
 
     int? checkedInShiftId = null;
     string? checkedInWorkDate = null;
@@ -5442,7 +5520,7 @@ async Task<IResult> ProcessDoorLock(HttpContext ctx)
                 ca = caVal
             });
 
-        if (isGranted)
+        if (isGranted && !unknownTime)
         {
             try
             {
