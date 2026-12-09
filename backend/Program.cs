@@ -5075,6 +5075,7 @@ async Task<IResult> ProcessDoorLock(HttpContext ctx)
     string? timestamp = ctx.Request.Query["timestamp"].FirstOrDefault() 
                      ?? ctx.Request.Query["ts"].FirstOrDefault() 
                      ?? ctx.Request.Query["time"].FirstOrDefault();
+    bool unknownTime = ctx.Request.Query["unknown_time"] == "1";   // khóa: lượt cũ trước khi mất điện, không có giờ thật
     string? format = ctx.Request.Query["format"].FirstOrDefault();
     string? card_uid = ctx.Request.Query["card_uid"].FirstOrDefault()
                     ?? ctx.Request.Query["card"].FirstOrDefault()
@@ -5252,6 +5253,8 @@ async Task<IResult> ProcessDoorLock(HttpContext ctx)
     long nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     if (long.TryParse(timestamp, out var devTs) && devTs > 1704067200 && devTs < nowUnix + 300)
         localNow = DateTimeOffset.FromUnixTimeSeconds(devTs).UtcDateTime.AddHours(7).ToString("yyyy-MM-dd HH:mm:ss");
+    // Không rõ giờ thật: giờ ghi là giờ nhận (không đúng giờ quẹt), đánh dấu trong ghi chú
+    if (unknownTime) statusMessage = "[Không rõ giờ quẹt] " + statusMessage;
 
     // Ghi nhật ký lịch sử mở cửa vào database (dùng giờ Việt Nam UTC+7)
     try
