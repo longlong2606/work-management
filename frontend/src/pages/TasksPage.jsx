@@ -3708,10 +3708,11 @@ function EditSubtaskModal({ isOpen, onClose, subtask, taskPlannedDate, taskDeadl
 
   // Tính toán mốc max (không được vượt quá hạn chót nhiệm vụ cha nếu có)
   const maxDueAt = useMemo(() => {
+    if (subtask?.status === "FINISHED") return undefined;
     if (!taskDeadline) return undefined;
     const s = taskDeadline.replace(" ", "T");
     return s.length >= 16 ? s.substring(0, 16) : s;
-  }, [taskDeadline]);
+  }, [taskDeadline, subtask?.status]);
 
   // Đảm bảo không bao giờ để min > max làm vô hiệu hóa bộ chọn ngày của trình duyệt
   const safeMinDueAt = useMemo(() => {

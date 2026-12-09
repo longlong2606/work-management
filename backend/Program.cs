@@ -756,16 +756,19 @@ app.MapPut("/api/subtasks/{id:long}", (long id, UpdateSubtaskRequest req, HttpCo
     if (!DateTime.TryParse(req.due_at, out var parsedDueAt))
         return Results.BadRequest(new { detail = "Định dạng hạn chót mục việc không hợp lệ!" });
 
-    if (!string.IsNullOrWhiteSpace((string?)subtask.planned_date) && DateTime.TryParse((string?)subtask.planned_date, out var taskPlannedDate))
+    if ((string?)subtask.subtask_status != "FINISHED")
     {
-        if (parsedDueAt < taskPlannedDate.Date)
-            return Results.BadRequest(new { detail = $"Hạn chót mục việc ({parsedDueAt:dd/MM/yyyy HH:mm}) không thể đặt trước ngày bắt đầu nhiệm vụ ({taskPlannedDate:dd/MM/yyyy})!" });
-    }
+        if (!string.IsNullOrWhiteSpace((string?)subtask.planned_date) && DateTime.TryParse((string?)subtask.planned_date, out var taskPlannedDate))
+        {
+            if (parsedDueAt < taskPlannedDate.Date)
+                return Results.BadRequest(new { detail = $"Hạn chót mục việc ({parsedDueAt:dd/MM/yyyy HH:mm}) không thể đặt trước ngày bắt đầu nhiệm vụ ({taskPlannedDate:dd/MM/yyyy})!" });
+        }
 
-    if (!string.IsNullOrWhiteSpace((string?)subtask.deadline) && DateTime.TryParse((string?)subtask.deadline, out var taskDeadline))
-    {
-        if (parsedDueAt > taskDeadline)
-            return Results.BadRequest(new { detail = $"Hạn chót mục việc ({parsedDueAt:dd/MM/yyyy HH:mm}) không được vượt quá hạn chót của nhiệm vụ ({taskDeadline:dd/MM/yyyy HH:mm})!" });
+        if (!string.IsNullOrWhiteSpace((string?)subtask.deadline) && DateTime.TryParse((string?)subtask.deadline, out var taskDeadline))
+        {
+            if (parsedDueAt > taskDeadline)
+                return Results.BadRequest(new { detail = $"Hạn chót mục việc ({parsedDueAt:dd/MM/yyyy HH:mm}) không được vượt quá hạn chót của nhiệm vụ ({taskDeadline:dd/MM/yyyy HH:mm})!" });
+        }
     }
 
     int cpPoints = Math.Max(0, req.cp_points);
