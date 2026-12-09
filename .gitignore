@@ -49,3 +49,9 @@ scratch_check.txt
 .env
 .env.local
 .env.*.local
+
+# Agent plugins & temporary demos
+.agents/
+frontend-shadcn-demo/
+run_demo.bat
+skills-lock.json

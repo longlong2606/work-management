@@ -1,8 +1,10 @@
 import React from "react";
 import { X, Users, Clock, AlertTriangle, CheckCircle2, Phone, Mail } from "lucide-react";
 
-export function RosterDetailModal({ shift, dateStr, members, events, onClose }) {
+export function RosterDetailModal({ shift, dateStr, members = [], events = [], onClose }) {
   if (!shift) return null;
+  const safeMembers = Array.isArray(members) ? members : [];
+  const safeEvents = Array.isArray(events) ? events : [];
 
   return (
     <div
@@ -103,13 +105,12 @@ export function RosterDetailModal({ shift, dateStr, members, events, onClose }) 
             >
               <Users size={18} color="#2563eb" />
               {(() => {
-                const present = members.filter(m => m.attendance_status === 'present').length;
-                const absent = members.filter(m => m.attendance_status === 'absent').length;
-                return `DANH SÁCH THÀNH VIÊN TRỰC (${present}/${members.length} ĐÃ BÁO CÓ MẶT)`;
+                const present = safeMembers.filter(m => m.attendance_status === 'present').length;
+                return `DANH SÁCH THÀNH VIÊN TRỰC (${present}/${safeMembers.length} ĐÃ BÁO CÓ MẶT)`;
               })()}
             </h4>
 
-            {members.length === 0 ? (
+            {safeMembers.length === 0 ? (
               <div
                 style={{
                   padding: 20,
@@ -124,7 +125,7 @@ export function RosterDetailModal({ shift, dateStr, members, events, onClose }) 
               </div>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                {members.map((m, idx) => {
+                {safeMembers.map((m, idx) => {
                   const isPresent = m.attendance_status === "present";
                   const isAbsent = m.attendance_status === "absent";
                   const cardBg = isPresent ? "#f0fdf4" : isAbsent ? "#fef2f2" : "#f8fafc";
@@ -236,7 +237,7 @@ export function RosterDetailModal({ shift, dateStr, members, events, onClose }) 
           </div>
 
           {/* Sự kiện của ca */}
-          {events && events.length > 0 && (
+          {safeEvents && safeEvents.length > 0 && (
             <div>
               <h4
                 style={{
@@ -250,10 +251,10 @@ export function RosterDetailModal({ shift, dateStr, members, events, onClose }) 
                 }}
               >
                 <Clock size={18} color="#d97706" />
-                SỰ KIỆN TRONG CA ({events.length})
+                SỰ KIỆN TRONG CA ({safeEvents.length})
               </h4>
               <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                {events.map((ev, i) => (
+                {safeEvents.map((ev, i) => (
                   <div
                     key={ev.id || i}
                     style={{
@@ -264,8 +265,53 @@ export function RosterDetailModal({ shift, dateStr, members, events, onClose }) 
                       borderLeft: "4px solid #f59e0b"
                     }}
                   >
-                    <div style={{ fontWeight: 700, fontSize: 15, color: "#92400e" }}>
-                      {ev.title}
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                      <div style={{ fontWeight: 700, fontSize: 15, color: "#92400e" }}>
+                        {ev.title}
+                      </div>
+                      {ev.duration_type === "week" ? (
+                        <span
+                          style={{
+                            fontSize: 11,
+                            fontWeight: 700,
+                            color: "#6d28d9",
+                            background: "#ede9fe",
+                            border: "1px solid #ddd6fe",
+                            padding: "2px 8px",
+                            borderRadius: 6,
+                          }}
+                        >
+                          🗓️ Trong 1 tuần ({ev.work_date} → {ev.end_date})
+                        </span>
+                      ) : ev.duration_type === "month" ? (
+                        <span
+                          style={{
+                            fontSize: 11,
+                            fontWeight: 700,
+                            color: "#1d4ed8",
+                            background: "#dbeafe",
+                            border: "1px solid #bfdbfe",
+                            padding: "2px 8px",
+                            borderRadius: 6,
+                          }}
+                        >
+                          📅 Cả tháng ({ev.work_date?.slice(0, 7)})
+                        </span>
+                      ) : ev.repeat_rule ? (
+                        <span
+                          style={{
+                            fontSize: 11,
+                            fontWeight: 700,
+                            color: "#6d28d9",
+                            background: "#ede9fe",
+                            border: "1px solid #ddd6fe",
+                            padding: "2px 8px",
+                            borderRadius: 6,
+                          }}
+                        >
+                          {ev.repeat_rule}
+                        </span>
+                      ) : null}
                     </div>
                     {ev.description && (
                       <div style={{ fontSize: 13, color: "#78350f", marginTop: 4 }}>
